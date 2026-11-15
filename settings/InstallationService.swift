@@ -87,13 +87,7 @@ enum InstallationService {
     defer { withExtendedLifetime(lock) {} }
     let before = try await QingTypeInstallationSession.state(app: source ?? installedURL)
     let cacheRoot = try QingTypeInstallCommands.cacheRoot()
-    let running = NSRunningApplication.runningApplications(withBundleIdentifier: QingTypeAppInstallation.bundleID)
-    for app in running { app.terminate() }
-    for _ in 0..<40 {
-      if running.allSatisfy(\.isTerminated) { break }
-      try await Task.sleep(nanoseconds: 100_000_000)
-    }
-    guard running.allSatisfy(\.isTerminated) else { throw SettingsError.invalid("输入法尚未退出，请完成当前输入后重试。") }
+    try await DeploymentService.stopInputMethod()
     let others = ["org.qingtype.settings", "org.qingtype.app"].flatMap { NSRunningApplication.runningApplications(withBundleIdentifier: $0) }.filter { $0.processIdentifier != getpid() }
     for app in others { app.terminate() }
     var report: QingTypeDeploymentReport?

@@ -53,7 +53,7 @@ struct SquirrelApp {
         do {
           let lock = try QingTypeDataLock(directory: userDir, exclusive: true)
           defer { withExtendedLifetime(lock) {} }
-          guard NSRunningApplication.runningApplications(withBundleIdentifier: "org.qingtype.inputmethod.QingType")
+          guard QingTypeInputService.running()
             .allSatisfy({ $0.processIdentifier == getpid() }) else { throw SettingsError.invalid("输入服务仍在运行，学习数据操作已停止。") }
           let source = CommandLine.arguments.count > index + 2 ? URL(fileURLWithPath: CommandLine.arguments[index + 2]) : nil
           let report = try QingTypeLearningMaintenance.run(api: rimeAPI, action: CommandLine.arguments[index + 1], directory: userDir, source: source)
@@ -92,7 +92,7 @@ struct SquirrelApp {
         do {
           let lock = try QingTypeDataLock(directory: userDir, exclusive: true)
           defer { withExtendedLifetime(lock) {} }
-          let running = NSRunningApplication.runningApplications(withBundleIdentifier: "org.qingtype.inputmethod.QingType")
+          let running = QingTypeInputService.running()
             .filter { $0.processIdentifier != getpid() }
           guard running.isEmpty else {
             throw SettingsError.invalid("清言输入法正在运行。请在清言设置中使用“保存并应用”，以便安全退出并重新部署。")
@@ -252,8 +252,8 @@ struct SquirrelApp {
       defer { withExtendedLifetime(dataLock) {} }
       // CLI diagnostics above are independent. A second service instance must
       // never compete with the installed input method for its IMK endpoint.
-      if let existing = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier!)
-        .first(where: { $0.processIdentifier != getpid() && !$0.isTerminated }) {
+      if let existing = QingTypeInputService.running(bundleIdentifier: Bundle.main.bundleIdentifier!)
+        .first(where: { $0.processIdentifier != getpid() }) {
         NSLog("QingType service already running, pid=%d", existing.processIdentifier)
         return
       }

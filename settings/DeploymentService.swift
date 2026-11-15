@@ -4,17 +4,20 @@ enum DeploymentService {
   /// Stops the running input service so an exclusive deployment can take the
   /// data lock. Enabling an input source can make macOS launch the service
   /// again, so callers stop it immediately before each deployment.
+  @MainActor
   @discardableResult
-  static func stopInputMethod(bundleIdentifier: String = "org.qingtype.inputmethod.QingType") async throws -> Bool {
-    let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier)
+  static func stopInputMethod(bundleIdentifier: String = QingTypeAppInstallation.bundleID) async throws -> Bool {
+    let running = QingTypeInputService.running(bundleIdentifier: bundleIdentifier)
     guard !running.isEmpty else { return false }
+    let pids = running.map(\.processIdentifier)
     for app in running { app.terminate() }
     for _ in 0..<40 {
-      if running.allSatisfy(\.isTerminated) { break }
+      if pids.allSatisfy(QingTypeInputService.hasExited) { break }
       try await Task.sleep(nanoseconds: 100_000_000)
     }
-    guard running.allSatisfy(\.isTerminated) else {
-      throw SettingsError.invalid("输入法尚未退出，请结束当前输入后重新应用。")
+    guard pids.allSatisfy(QingTypeInputService.hasExited),
+          QingTypeInputService.running(bundleIdentifier: bundleIdentifier).isEmpty else {
+      throw SettingsError.invalid("清言输入服务仍在运行。请确认或取消当前候选，切换到系统的 ABC 输入法后重试。")
     }
     return true
   }
@@ -40,19 +43,10 @@ enum DeploymentService {
     let lock = try QingTypeInstallLock(destination: InstallationService.installedURL)
     defer { withExtendedLifetime(lock) {} }
     guard try QingTypeSettings.load() == saved else { throw SettingsError.invalid("设置文件已被其他程序修改，请重开设置后再安装。") }
-    let running = NSRunningApplication.runningApplications(withBundleIdentifier: "org.qingtype.inputmethod.QingType")
-    for app in running { app.terminate() }
-    for _ in 0..<40 {
-      if running.allSatisfy(\.isTerminated) { break }
-      try await Task.sleep(nanoseconds: 100_000_000)
-    }
-    guard running.allSatisfy(\.isTerminated) else { throw SettingsError.invalid("输入法尚未退出，请结束当前输入后重新安装方案。") }
+    let wasRunning = try await stopInputMethod()
     var restart = true
     defer {
-      if restart && !running.isEmpty {
-        let config = NSWorkspace.OpenConfiguration(); config.activates = false
-        NSWorkspace.shared.openApplication(at: inputMethodURL(), configuration: config, completionHandler: nil)
-      }
+      if restart && wasRunning { startInputMethod(at: inputMethodURL()) }
     }
     let installation: RimeIceInstallation
     do {
@@ -97,23 +91,11 @@ enum DeploymentService {
 
   @MainActor
   static func apply(_ settings: QingTypeSettings) async throws -> QingTypeDeploymentReport {
-    let running = NSRunningApplication.runningApplications(withBundleIdentifier: "org.qingtype.inputmethod.QingType")
-    for app in running { app.terminate() }
-    for _ in 0..<40 {
-      if running.allSatisfy(\.isTerminated) { break }
-      try await Task.sleep(nanoseconds: 100_000_000)
-    }
-    guard running.allSatisfy(\.isTerminated) else {
-      throw SettingsError.invalid("输入法尚未退出，请结束当前输入后重新应用。")
-    }
+    let wasRunning = try await stopInputMethod()
     let appURL = inputMethodURL()
     var shouldRestart = true
     defer {
-      if shouldRestart && !running.isEmpty {
-        let config = NSWorkspace.OpenConfiguration()
-        config.activates = false
-        NSWorkspace.shared.openApplication(at: appURL, configuration: config, completionHandler: nil)
-      }
+      if shouldRestart && wasRunning { startInputMethod(at: appURL) }
     }
     do {
       let report = try await QingTypeConfigurationApply.apply(settings, to: QingTypePaths.userDirectory) {

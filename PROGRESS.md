@@ -1,6 +1,13 @@
 # 当前进度
 
-更新时间：2026-11-09（Asia/Shanghai）。目标/边界见 AGENTS.md，验收标准见 ROADMAP.md。
+更新时间：2026-11-10（Asia/Shanghai）。目标/边界见 AGENTS.md，验收标准见 ROADMAP.md。
+
+## 保存并应用误报输入服务尚未退出（2026-11-10）
+
+- macOS 27.2 现场日志显示输入服务正常退出后，Launch Services 仍保留其退出记录。隔离应用复现旧进程退出后，AppKit 的 `isTerminated` 至少 6 秒仍为 `false`，超过设置页 4 秒的退出等待。
+- 保存设置、安装和学习维护共用正常退出流程，使用进程实际存活状态判断，并在继续前检查系统是否重启了服务。部署和学习 worker 仍须取得独占数据锁。隔离应用验证旧进程退出后约 0.1 秒继续、独占锁可用、启动得到新 PID；进程拒绝退出时操作中止，独占锁仍不可用。
+- 标准 arm64 构建与带必需雾凇夹具的完整回归通过，含存活、已退出和无效 PID 的回归检查。
+- 已在本机 macOS 27.2 安装 0.6.6 修复构建。设置应用和输入服务的严格签名、安装包内容及运行映像 UUID 核对通过，清言简体输入源保持选中。旧程序归档已解压并验证。启动前 1,374 项用户文件和链接一致，启动后仅模型运行状态文件更新，万象模型仍处于启动校验后的回退状态。设置窗口已打开到「输入」页，实际保存与跨应用输入及 macOS 14、15、26 实机验证待补。安装记录位于忽略的 `build/apply-exit-live/`。
 
 ## 0.6.6 预览版发布（2026-11-09）
 
@@ -340,7 +347,7 @@
 
 ## 当前版本与支持范围
 
-本机已安装 **0.6.5 本地构建**；最新公开预览为 [v0.6.6-preview.1](https://github.com/0D00-0721-0/qingyan-shurufa/releases/tag/v0.6.6-preview.1)，支持 M 芯片 Mac，macOS 14+。
+本机已安装 **0.6.6 本地修复构建**。公开预览为 [v0.6.6-preview.1](https://github.com/0D00-0721-0/qingyan-shurufa/releases/tag/v0.6.6-preview.1)，支持 M 芯片 Mac，macOS 14+。
 新发布 [v0.6.4-preview.1](https://github.com/0D00-0721-0/qingtype/releases/tag/v0.6.4-preview.1)，tag 指向 88db9e09a5b364bf2389ad709a8a9534177d0a84；公开 DMG 17,111,132 字节、SHA-256 000349a8944f14d10084737bac894dc7909ce84a33d904833cddf99776b8adc6，源码 tar.gz 627,800 字节、SHA-256 a2865393eec2931e9ffbbe681436d644f25b3ab9d9a958f4b7f2363a84d2cc24。
 上一版 [v0.6.3-preview.1](https://github.com/0D00-0721-0/qingtype/releases/tag/v0.6.3-preview.1)，tag 指向 8eac967d8e571dd81a9e15dc562df014cf55b0d5，DMG SHA-256 20eba9ef059da565869c4c2d7c6fefccc7bf4e96a1cc6c7a12039418816d1ec7；该包升级输入法时的失败原因与修复见前文。
 上一版 [v0.6.2-preview.1](https://github.com/0D00-0721-0/qingtype/releases/tag/v0.6.2-preview.1)，tag 为 0c3f156f2c44ce1b53374b72ff1f1149e51f3404。用户明确不再开发/验收 Intel，此约束已写入 AGENTS.md、构建入口和 CI。

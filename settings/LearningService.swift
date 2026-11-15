@@ -8,19 +8,10 @@ enum LearningService {
     guard try QingTypeAppInstallation.version(at: appURL).compare("0.5.0", options: .numeric) != .orderedAscending else {
       throw SettingsError.invalid("请先在“开始使用”更新输入服务，再管理学习数据。")
     }
-    let running = NSRunningApplication.runningApplications(withBundleIdentifier: QingTypeAppInstallation.bundleID)
-    running.forEach { $0.terminate() }
-    for _ in 0..<40 {
-      if running.allSatisfy(\.isTerminated) { break }
-      try await Task.sleep(nanoseconds: 100_000_000)
-    }
-    guard running.allSatisfy(\.isTerminated) else { throw SettingsError.invalid("请结束当前输入，待输入服务退出后重试。") }
+    let wasRunning = try await DeploymentService.stopInputMethod()
     var restart = true
     defer {
-      if restart && !running.isEmpty {
-        let config = NSWorkspace.OpenConfiguration(); config.activates = false
-        NSWorkspace.shared.openApplication(at: appURL, configuration: config, completionHandler: nil)
-      }
+      if restart && wasRunning { DeploymentService.startInputMethod(at: appURL) }
     }
     let result = try await Task.detached {
       let task = Process(); task.executableURL = appURL.appendingPathComponent("Contents/MacOS/QingType")

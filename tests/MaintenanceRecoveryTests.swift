@@ -12,6 +12,21 @@ struct MaintenanceRecoveryTests {
     try fm.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? fm.removeItem(at: root) }
 
+    // A retained PID from an AppKit application record must stop blocking
+    // maintenance when the corresponding process has actually exited.
+    let service = Process()
+    service.executableURL = URL(fileURLWithPath: "/bin/sleep")
+    service.arguments = ["30"]
+    try service.run()
+    let pid = service.processIdentifier
+    let exitedWhileRunning = QingTypeInputService.hasExited(pid)
+    service.terminate()
+    service.waitUntilExit()
+    try expect(!exitedWhileRunning && QingTypeInputService.hasExited(pid),
+               "input service exit checks use actual process lifetime")
+    try expect(!QingTypeInputService.hasExited(-1) && !QingTypeInputService.hasExited(0),
+               "invalid input service PIDs cannot be treated as confirmed exits")
+
     // Backup retention keeps only the newest QingType-owned transaction backups.
     let backups = root.appendingPathComponent("backups")
     try fm.createDirectory(at: backups, withIntermediateDirectories: true)
@@ -162,6 +177,7 @@ struct MaintenanceRecoveryTests {
                                                signature: QingTypeInstallationCheck.verifySignature)
     try expect(status.state == .corrupted, "signature failure marks the install as corrupted")
 
+    print("PASS: input service exit checks distinguish live, exited, and invalid PIDs")
     print("PASS: backup retention keeps the newest transaction backups and ignores unrelated entries")
     print("PASS: compile failures move derived artifacts aside and restore them on failure")
     print("PASS: signature verification marks tampered installs as corrupted")
