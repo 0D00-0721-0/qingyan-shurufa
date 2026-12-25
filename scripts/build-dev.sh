@@ -44,7 +44,7 @@ yaml_build_dir=$(swift build --package-path dependencies -c release --show-bin-p
 install -m 644 dependencies/.build/checkouts/Yams/LICENSE "$app/Contents/Resources/Yams-LICENSE.txt"
 install -m 644 dependencies/.build/checkouts/Yams/LICENSE "$settings_app/Contents/Resources/Yams-LICENSE.txt"
 yaml_flags=(-I "$yaml_build_dir" -I "$yaml_build_dir/Modules" -I dependencies/.build/checkouts/Yams/Sources/CYaml/include -L "$yaml_build_dir" -lQingTypeYAML)
-compile_target="$(uname -m)-apple-macos14.0"
+compile_target="$(uname -m)-apple-macos26.0"
 echo "编译清言输入法…"
 swiftc -parse-as-library -swift-version 5 -enable-bare-slash-regex -module-name QingType \
   -target "$compile_target" \

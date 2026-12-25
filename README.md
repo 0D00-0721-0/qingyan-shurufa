@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <img alt="macOS 14+" src="https://img.shields.io/badge/macOS-14%2B-black?logo=apple">
+  <img alt="macOS 26+" src="https://img.shields.io/badge/macOS-26%2B-black?logo=apple">
   <img alt="Apple Silicon" src="https://img.shields.io/badge/Apple%20Silicon-arm64-blue">
   <img alt="Swift" src="https://img.shields.io/badge/Swift-native-orange?logo=swift">
   <img alt="GPL-3.0" src="https://img.shields.io/badge/license-GPL--3.0-green">
@@ -21,7 +21,7 @@
 
 **QingType（清言）** 是一款基于 [Rime](https://rime.im/) 与 [鼠须管 Squirrel](https://github.com/rime/squirrel) 的开源 macOS 中文输入法。它通过原生 macOS 界面，把输入方案、词库、学习数据和本地语言模型的常用管理流程整合起来。
 
-> **当前源码版本为 0.6.7。** 预览版支持 Apple Silicon（M 系列）Mac，要求 macOS 14 或更高版本。下载前请阅读预览版说明和已知限制。
+> **当前源码版本为 0.6.7。** 预览版支持 Apple Silicon（M 系列）Mac，要求 macOS 26 或更高版本。下载前请阅读预览版说明和已知限制。
 
 ## 下载与安装
 
@@ -39,7 +39,7 @@
 当前 GitHub 预览包使用临时签名，**尚未完成 Apple Developer ID 签名与公证**。macOS 可能显示安全提示或阻止首次打开。请仅从本仓库 Releases 下载，并仔细核对发布说明；不要从不明来源下载所谓的修复包。
 
 已知限制：
-- 目前仅支持 Apple Silicon（arm64），最低系统版本为 macOS 14。
+- 目前仅支持 Apple Silicon（arm64），最低系统版本为 macOS 26。
 - 部分应用兼容性、多显示器、休眠恢复和长期运行场景仍在持续验收。
 - 在 macOS 27.0.1 上，系统 API 限制可能导致输入源无法由卸载流程自动停用和恢复。若系统无法确认输入源已停用，卸载流程会中止；请勿强制删除仍在使用的输入法组件。
 - 预览版尚未完成干净系统上的完整安装、升级、卸载验收，不应视为已覆盖所有环境的正式稳定版。

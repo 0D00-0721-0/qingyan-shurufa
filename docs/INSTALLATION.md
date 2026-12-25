@@ -69,8 +69,8 @@ python3 tests/DistributionTests.py
 默认从 `dependencies/runtime.lock.json` 指定的官方 Squirrel 1.1.2 包提取运行库，
 核对 25,498,033 字节及固定 SHA-256 后缓存到 `build/runtime`。本机不需要安装鼠须管。
 `QINGTYPE_RUNTIME_APP` 为显式开发覆盖，不是默认来源。
-仅支持 M 芯片 Mac，输出编译目标为 macOS 14.0，安装包标注 arm64。
-没有在真实 macOS 14 或全新 Mac 上完成整套图形验收；Intel 不在支持范围内。
+仅支持 M 芯片 Mac，输出编译目标为 macOS 26.0，安装包标注 arm64。
+没有在真实 macOS 26 或全新 Mac 上完成整套图形验收；Intel 与 macOS 26 之前的系统不在支持范围内。
 
 安装包只包含基础输入，不包含 `.gram`、雾凇方案、用户设置或学习数据。
 `DistributionTests.py` 检查元数据与实际 Mach-O 最低系统版本、动态库路径、资源边界，

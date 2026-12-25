@@ -6,7 +6,7 @@
 
 - QingType（清言输入法）是基于 Rime / Squirrel 的原生 macOS 中文输入法项目。
 - 应用主体使用 Swift，并结合 AppKit、SwiftUI 与 Rime 输入引擎。
-- 当前目标平台为 Apple Silicon（arm64），最低支持 macOS 14。除非项目维护者明确提出，不新增 Intel 支持。
+- 当前目标平台为 Apple Silicon（arm64），最低支持 macOS 26。除非项目维护者明确提出，不新增 Intel 或旧版 macOS 支持。
 - 基础拼音方案随应用提供；雾凇拼音、万象模型等扩展组件由用户主动选择安装。
 
 ## 核心架构约束

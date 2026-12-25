@@ -41,7 +41,7 @@ for bundle in [app, payload]:
 assert outer['CFBundleIdentifier'] == 'org.qingtype.app'
 assert inner['CFBundleIdentifier'] == 'org.qingtype.inputmethod.QingType'
 assert outer['CFBundleShortVersionString'] == inner['CFBundleShortVersionString']
-assert outer['LSMinimumSystemVersion'] == inner['LSMinimumSystemVersion'] == '14.0'
+assert outer['LSMinimumSystemVersion'] == inner['LSMinimumSystemVersion'] == '26.0'
 assert outer.get('LSUIElement') is True, 'Installed settings must stay out of the Dock'
 assert info(settings).get('LSUIElement') is True, 'Fallback settings must stay out of the Dock'
 assert inner['InputMethodConnectionName'] == inner['CFBundleIdentifier'] + '_Connection'
@@ -55,7 +55,7 @@ for relative in ['Frameworks/librime.1.dylib', 'Frameworks/rime-plugins',
     assert (payload / 'Contents' / relative).exists(), relative
 for binary in [app / 'Contents/MacOS/QingTypeSettings', payload / 'Contents/MacOS/QingType']:
     headers = subprocess.check_output(['/usr/bin/otool', '-l', str(binary)], text=True)
-    assert 'minos 14.0' in headers, 'Info.plist must match the compiled deployment target'
+    assert 'minos 26.0' in headers, 'Info.plist must match the compiled deployment target'
     links = subprocess.check_output(['/usr/bin/otool', '-L', str(binary)], text=True)
     assert '/Library/Input Methods/Squirrel.app' not in links
     assert '/Users/yuyiyang/' not in '\n'.join(links.splitlines()[1:])

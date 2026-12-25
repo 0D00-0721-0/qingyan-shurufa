@@ -145,7 +145,7 @@ def verify_installation(package, app, input_service, *, expected_commit, expecte
              (input_service / settings, 'org.qingtype.settings', 'QingTypeSettings')]
     bundles = [p for p, _, _ in roles]
     record = check_bundle_identity(bundles, require_clean=True, expected_commit=expected_commit)
-    if (record.get('format') != 1 or record.get('architecture') != 'arm64' or record.get('minimumMacOS') != '14.0'
+    if (record.get('format') != 1 or record.get('architecture') != 'arm64' or record.get('minimumMacOS') != '26.0'
             or record.get('explicitRuntimeOverride') is not False
             or record.get('sourceRepository') != SOURCE_REPOSITORY):
         raise ValueError('Unknown or unsupported acceptance build provenance')

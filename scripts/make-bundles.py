@@ -27,7 +27,7 @@ info = rename(source)
 if tag is not None:
     info['QingTypeReleaseTag'] = tag
 info.update(CFBundleDisplayName='清言', CFBundleName='清言', CFBundleShortVersionString=version, CFBundleVersion=version,
-            CFBundleIconFile='QingType.icns', LSMinimumSystemVersion='14.0')
+            CFBundleIconFile='QingType.icns', LSMinimumSystemVersion='26.0')
 # Sandboxed text clients resolve the endpoint using the full bundle identifier.
 info['InputMethodConnectionName'] = info['CFBundleIdentifier'] + '_Connection'
 (app / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
@@ -43,7 +43,7 @@ settings_info = dict(CFBundleIdentifier='org.qingtype.settings', CFBundleExecuta
                      CFBundleName='清言设置', CFBundleDisplayName='清言设置', CFBundleVersion=version,
                      CFBundleShortVersionString=version, CFBundlePackageType='APPL',
                      CFBundleIconFile='QingType.icns', NSPrincipalClass='NSApplication',
-                     NSHighResolutionCapable=True, LSMinimumSystemVersion='14.0', LSUIElement=True)
+                     NSHighResolutionCapable=True, LSMinimumSystemVersion='26.0', LSUIElement=True)
 if tag is not None:
     settings_info['QingTypeReleaseTag'] = tag
 (settings / 'Contents/Info.plist').write_bytes(plistlib.dumps(settings_info))

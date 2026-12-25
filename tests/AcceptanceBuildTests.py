@@ -22,7 +22,7 @@ class AcceptanceBuildTests(unittest.TestCase):
         self.app = self.root / 'Applications/清言.app'
         self.input = self.root / 'Input Methods/QingType.app'
         self.record = dict(format=1, sourceCommit='a' * 40, workingTreeClean=True,
-                           architecture='arm64', minimumMacOS='14.0', explicitRuntimeOverride=False,
+                           architecture='arm64', minimumMacOS='26.0', explicitRuntimeOverride=False,
                            sourceRepository='https://github.com/0D00-0721-0/qingyan-shurufa')
         payload = self.package / 'Contents/Resources/InputMethod/QingType.app'
         self.make_bundle(self.package, 'org.qingtype.app', 'QingTypeSettings')
@@ -41,7 +41,7 @@ class AcceptanceBuildTests(unittest.TestCase):
         binary.write_bytes(b'synthetic executable')
         binary.chmod(0o755)
         info = dict(CFBundleIdentifier=identifier, CFBundleExecutable=executable,
-                    CFBundleVersion='1.2.3', CFBundleShortVersionString='1.2.3', LSMinimumSystemVersion='14.0')
+                    CFBundleVersion='1.2.3', CFBundleShortVersionString='1.2.3', LSMinimumSystemVersion='26.0')
         (bundle / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
 
     def verify(self, signature=lambda app: None, runtime=None):

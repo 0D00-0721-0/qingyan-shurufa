@@ -26,7 +26,7 @@ provenance = {
     'sourceCommit': output('git', 'rev-parse', 'HEAD'),
     'workingTreeClean': not output('git', 'status', '--porcelain'),
     'architecture': platform.machine(),
-    'minimumMacOS': '14.0',
+    'minimumMacOS': '26.0',
     'swift': output('swiftc', '--version').splitlines()[0],
     'sdkVersion': output('xcrun', '--show-sdk-version'),
     'runtimePackage': json.loads((project / 'dependencies/runtime.lock.json').read_text()),

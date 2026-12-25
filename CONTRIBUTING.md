@@ -21,7 +21,7 @@
 
 ## 本机开发环境
 
-当前项目面向 Apple Silicon Mac，最低目标系统为 macOS 14。需要 Swift 工具链和 macOS SDK，可使用 Xcode 或 Command Line Tools。
+当前项目面向 Apple Silicon Mac，最低目标系统为 macOS 26。需要 Swift 工具链和 macOS SDK，可使用 Xcode 或 Command Line Tools。
 
 ```sh
 git clone https://github.com/0D00-0721-0/qingyan-shurufa.git
