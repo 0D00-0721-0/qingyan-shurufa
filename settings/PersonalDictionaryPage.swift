@@ -28,58 +28,68 @@ struct PersonalDictionaryPage: View {
   }
 
   var body: some View {
+    let words = visibleWords
     VStack(alignment: .leading, spacing: 14) {
-      HStack {
-        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-        TextField("搜索词语或拼音", text: $query).textFieldStyle(.roundedBorder).accessibilityLabel("搜索个人词条")
-        Picker("排序", selection: $sort) {
-          ForEach(WordSort.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-        }.frame(width: 165)
-      }
-      HStack(spacing: 12) {
-        Button("新增", systemImage: "plus") { editor = PersonalWord(text: "", pinyin: "") }
-        Button("编辑", systemImage: "pencil") { editor = selectedWord }.disabled(selectedWord == nil)
-        Button("删除", systemImage: "minus") {
-          model.settings.personalWords.removeAll { selection.contains($0.id) }
-          selection = []
-        }.disabled(selection.isEmpty)
-        Spacer(minLength: 0)
-        Button("导入…", systemImage: "square.and.arrow.down", action: chooseImport)
-        Menu {
-          ForEach(PersonalDictionaryFormat.allCases) { format in
-            Button(format.title) { exportWords(format) }
-          }
-        } label: { Label("导出", systemImage: "square.and.arrow.up") }
-          .disabled(model.settings.personalWords.isEmpty)
-      }.controlSize(.small)
-      Table(visibleWords, selection: $selection) {
-        TableColumn("词语", value: \.text).width(min: 120)
-        TableColumn("拼音", value: \.pinyin).width(min: 140)
-        TableColumn("词频") { Text(String($0.weight)).monospacedDigit() }.width(85)
-      }
-      .frame(height: 320)
-      .overlay {
-        if visibleWords.isEmpty {
-          VStack(spacing: 8) {
-            Image(systemName: query.isEmpty ? "text.badge.plus" : "magnifyingglass").font(.title)
-            Text(query.isEmpty ? "添加第一条个人词语" : "没有匹配的词条").font(.headline)
-            Text(query.isEmpty ? "填写词语、拼音和词频，或从文本文件导入。" : "试试词语的一部分或无声调拼音。")
-              .font(.callout).foregroundStyle(.secondary)
-          }.padding().allowsHitTesting(false)
+      if model.settings.personalWords.isEmpty {
+        SettingsEmptyState(item: .personal, title: "添加第一条个人词语", note: "手动填写词语、拼音和词频，或从 CSV、TSV、TXT 文件导入。") {
+          Button("新增词语", systemImage: "plus", action: addWord).buttonStyle(.borderedProminent)
+          Button("导入…", systemImage: "square.and.arrow.down", action: chooseImport)
         }
+      } else {
+        HStack {
+          Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+          TextField("搜索词语或拼音", text: $query).textFieldStyle(.roundedBorder).accessibilityLabel("搜索个人词条")
+          Picker("排序", selection: $sort) {
+            ForEach(WordSort.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+          }.frame(width: 165)
+        }
+        HStack(spacing: 12) {
+          Button("新增", systemImage: "plus", action: addWord)
+          Button("编辑", systemImage: "pencil") { editor = selectedWord }.disabled(selectedWord == nil)
+          Button("删除", systemImage: "minus") {
+            model.settings.personalWords.removeAll { selection.contains($0.id) }
+            selection = []
+          }.disabled(selection.isEmpty)
+          Spacer(minLength: 0)
+          Button("导入…", systemImage: "square.and.arrow.down", action: chooseImport)
+          Menu {
+            ForEach(PersonalDictionaryFormat.allCases) { format in
+              Button(format.title) { exportWords(format) }
+            }
+          } label: { Label("导出", systemImage: "square.and.arrow.up") }
+            .disabled(model.settings.personalWords.isEmpty)
+        }.controlSize(.small)
+        if words.isEmpty {
+          ContentUnavailableView {
+            Label("没有匹配的词条", systemImage: "magnifyingglass")
+          } description: {
+            Text("试试词语的一部分或无声调拼音。")
+          } actions: {
+            Button("清空搜索") { query = "" }
+          }.frame(minHeight: 215)
+        } else {
+          Table(words, selection: $selection) {
+            TableColumn("词语", value: \.text).width(min: 120)
+            TableColumn("拼音", value: \.pinyin).width(min: 140)
+            TableColumn("词频") { Text(String($0.weight)).monospacedDigit() }.width(85)
+          }.frame(height: 320)
+        }
+        HStack {
+          Text("\(model.settings.personalWords.count) 条词语\(query.isEmpty ? "" : " · 显示 \(words.count) 条")")
+          Spacer()
+          if !selection.isEmpty { Text("已选择 \(selection.count) 条") }
+        }.font(.caption).foregroundStyle(.secondary)
       }
-      HStack {
-        Text("\(model.settings.personalWords.count) 条词语\(query.isEmpty ? "" : " · 显示 \(visibleWords.count) 条")")
-        Spacer()
-        if !selection.isEmpty { Text("已选择 \(selection.count) 条") }
-      }.font(.caption).foregroundStyle(.secondary)
       Text("编辑和导入后，点击“保存并应用”使词条生效。删除个人词条不会清除自动学习记录；曾经学过的同名词仍可能出现在候选中。")
         .font(.callout).foregroundStyle(.secondary)
       Text("支持无声调全拼（音节用空格分隔，ü 可写 v）。个人词库会同时用于全拼和小鹤双拼。")
         .font(.caption).foregroundStyle(.secondary)
     }
     .disabled(model.busy || model.loadFailed)
-    .onChange(of: query) { _, _ in selection.formIntersection(Set(visibleWords.map(\.id))) }
+    .onChange(of: words.map(\.id)) { _, ids in
+      selection.formIntersection(Set(ids))
+      if model.settings.personalWords.isEmpty { query = "" }
+    }
     .sheet(item: $editor) { value in
       PersonalWordEditor(word: value) { word in
         model.settings.personalWords = try QingTypePersonalDictionary.upsert(word, in: model.settings.personalWords)
@@ -94,6 +104,10 @@ struct PersonalDictionaryPage: View {
         preview = nil
       }
     }
+  }
+
+  private func addWord() {
+    editor = PersonalWord(text: "", pinyin: "")
   }
 
   private func chooseImport() {

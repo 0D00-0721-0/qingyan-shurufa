@@ -12,8 +12,8 @@ struct LearningPage: View {
     VStack(alignment: .leading, spacing: 20) {
       GroupBox {
         VStack(alignment: .leading, spacing: 10) {
-          Toggle("自动学习选词", isOn: $model.settings.learningEnabled)
-          Text("根据选过的词语调整后续候选。更改后请点击“保存并应用”。关闭时不使用或新增学习记录，已有记录保留。")
+          Toggle("根据选词习惯调整排序", isOn: $model.settings.learningEnabled).toggleStyle(.switch)
+          Text("关闭后不再使用或新增学习记录，已有记录会保留。")
             .font(.callout).foregroundStyle(.secondary)
         }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
       }
@@ -27,7 +27,7 @@ struct LearningPage: View {
               .disabled(model.latestLearningBackup == nil)
           }.disabled(actionsDisabled)
           Button("打开学习备份文件夹", systemImage: "folder") { model.openLearningBackups() }
-          Text("恢复时会合并已有记录，并自动保存恢复前的备份。全拼与小鹤共享学习记录，雾凇使用独立记录。")
+          Text("恢复前自动备份，再与已有记录合并。全拼和小鹤双拼共享记录，雾凇单独学习。")
             .font(.callout).foregroundStyle(.secondary)
           if model.isDirty { Text("请先保存其他设置，再管理学习数据。").font(.callout).foregroundStyle(.orange) }
         }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
@@ -36,12 +36,16 @@ struct LearningPage: View {
         VStack(alignment: .leading, spacing: 12) {
           Text("学习数据包含选过的词组、拼音编码、使用次数及排序权重，可能含姓名、地址等私人词语。数据保存在本机，清言不会主动上传。备份也包含这些信息，请妥善保管。")
             .font(.callout).foregroundStyle(.secondary)
-          HStack {
-            Button("重置学习记录…", role: .destructive) { confirmation = "reset" }
-            Button("清除记录及本机备份…", role: .destructive) { confirmation = "erase" }
-          }.disabled(actionsDisabled)
-          Text("重置会保留一份恢复备份。彻底清除会同时删除本地同步快照与清言学习备份；手动导出的副本需自行删除。如不希望继续积累记录，请先关闭自动学习并保存。")
-            .font(.caption).foregroundStyle(.secondary)
+          DisclosureGroup("重置或清除学习记录") {
+            VStack(alignment: .leading, spacing: 10) {
+              HStack {
+                Button("重置学习记录…", role: .destructive) { confirmation = "reset" }
+                Button("清除记录及本机备份…", role: .destructive) { confirmation = "erase" }
+              }.disabled(actionsDisabled)
+              Text("重置会保留一份恢复备份。彻底清除会同时删除本地同步快照与清言学习备份；手动导出的副本需自行删除。如不希望继续积累记录，请先关闭自动学习并保存。")
+                .font(.caption).foregroundStyle(.secondary)
+            }.padding(.top, 10)
+          }
         }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
       }
     }

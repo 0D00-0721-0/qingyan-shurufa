@@ -15,6 +15,8 @@ python3 scripts/version.py check-bundles build/QingType.app 'build/QingType.app/
 mkdir -p build
 swiftc -parse-as-library -swift-version 5 sources/QingTypeInputSafety.swift tests/InputSafetyTests.swift -framework AppKit -o build/input-safety-tests
 build/input-safety-tests
+swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos14.0 shared/QingTypeFuzzyPinyin.swift settings/SettingsNavigation.swift tests/SettingsNavigationTests.swift -framework SwiftUI -o build/settings-navigation-tests
+build/settings-navigation-tests
 yaml_build_dir=$(swift build --package-path dependencies -c release --show-bin-path)
 yaml_flags=(-I "$yaml_build_dir" -I "$yaml_build_dir/Modules" -I dependencies/.build/checkouts/Yams/Sources/CYaml/include -L "$yaml_build_dir" -lQingTypeYAML)
 swiftc -parse-as-library -swift-version 5 sources/InputSource.swift shared/*.swift tests/InputSourceQueryTests.swift "${yaml_flags[@]}" -framework InputMethodKit -o build/input-source-query-tests
@@ -48,6 +50,8 @@ swiftc -parse-as-library -swift-version 5 shared/*.swift tests/WanxiangUpdateTes
 build/wanxiang-update-tests
 swiftc -parse-as-library -swift-version 5 shared/*.swift tests/MetadataRequestTests.swift "${yaml_flags[@]}" -o build/metadata-request-tests
 build/metadata-request-tests
+swiftc -parse-as-library -swift-version 5 shared/*.swift tests/ResumableDownloadTests.swift "${yaml_flags[@]}" -o build/resumable-download-tests
+build/resumable-download-tests
 swiftc -parse-as-library -swift-version 5 shared/*.swift tests/LearningTests.swift "${yaml_flags[@]}" -o build/learning-tests
 build/learning-tests
 swiftc -parse-as-library -swift-version 5 shared/*.swift tests/MaintenanceTests.swift "${yaml_flags[@]}" -o build/maintenance-tests

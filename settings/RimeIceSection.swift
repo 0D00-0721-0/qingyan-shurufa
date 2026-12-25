@@ -35,7 +35,7 @@ extension SettingsModel {
           message = "发现雾凇更新，等待确认安装。"
         }
       } catch {
-        if Task.isCancelled || (error as? URLError)?.code == .cancelled { message = "已取消雾凇更新检查。" }
+        if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled { message = "已取消雾凇更新检查。" }
         else { failed = true; message = error.localizedDescription }
       }
     }
@@ -50,9 +50,9 @@ extension SettingsModel {
     pendingRimeIceUpdate = nil
     busy = true; failed = false
     message = folder == nil ? "正在准备下载雾凇官方完整包…" : "正在校验雾凇完整方案…"
-    canCancelDownload = folder == nil; transferProgress = nil
+    canCancelDownload = folder == nil; checkingComponentUpdate = folder == nil && update == nil; transferProgress = nil
     componentTask = Task {
-      defer { busy = false; canCancelDownload = false; transferProgress = nil; componentTask = nil }
+      defer { busy = false; checkingComponentUpdate = false; endTransfer(); componentTask = nil }
       var downloaded: RimeIceDownload?
       defer { if let downloaded { try? FileManager.default.removeItem(at: downloaded.directory) } }
       do {
@@ -62,13 +62,13 @@ extension SettingsModel {
           if let update { package = update }
           else { package = try await QingTypeRimeIceUpdates.check(installed: nil, directory: QingTypePaths.userDirectory) }
           try Task.checkCancellation()
-          message = "正在下载并校验雾凇官方完整包…"
+          let transferID = beginTransfer(totalBytes: package.asset.size, sha256: package.sha256, message: "正在下载雾凇官方完整包…")
           downloaded = try await QingTypeRimeIceDownload.official(package) { [self] progress in
-            Task { @MainActor in if self.canCancelDownload { self.transferProgress = progress } }
+            Task { @MainActor in self.updateTransferProgress(progress, sessionID: transferID) }
           }
         }
         try Task.checkCancellation()
-        canCancelDownload = false; transferProgress = nil
+        endTransfer()
         guard let root = folder ?? downloaded?.root else { throw SettingsError.invalid("找不到雾凇方案文件。") }
         message = "正在安装雾凇依赖并验证当前方案…"
         let result = try await DeploymentService.installRimeIce(from: root, saved: original,
@@ -85,7 +85,9 @@ extension SettingsModel {
             : "雾凇已安装。选择“雾凇拼音”并保存应用即可使用。"
         }
       } catch {
-        if Task.isCancelled || (error as? URLError)?.code == .cancelled { message = "已取消下载，当前输入设置保持不变。" }
+        if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled {
+          handleCancelledTransfer(checkMessage: "已取消雾凇更新检查。")
+        }
         else { failed = true; message = error.localizedDescription }
       }
     }
@@ -103,33 +105,56 @@ extension SettingsModel {
 
 struct RimeIceSection: View {
   @ObservedObject var model: SettingsModel
+  private var blocked: Bool { model.busy || model.loadFailed || !model.inputReady || model.isDirty }
+
   var body: some View {
-    Section("雾凇拼音") {
-      if let asset = model.settings.rimeIce {
-        LabeledContent("已安装方案", value: "雾凇拼音 · \(asset.version)")
-        Text("\(asset.source) · \(asset.files.count) 个资源文件")
-          .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-      } else {
-        Text("安装官方完整方案，包含中文词库、英文、拆字反查及 Lua 扩展。")
-          .font(.callout).foregroundStyle(.secondary)
-      }
-      HStack {
-        if model.settings.rimeIce == nil { Button("下载并安装官方方案") { model.installRimeIce() } }
-        else { Button("检查雾凇更新", action: model.checkRimeIceUpdate) }
-        Button("从方案文件夹导入…", action: model.chooseRimeIceFolder)
-        Link("上游项目", destination: URL(string: "https://github.com/iDvel/rime-ice")!)
-      }.disabled(model.busy || model.loadFailed || !model.inputReady)
-      if let update = model.pendingRimeIceUpdate {
-        let size = ByteCountFormatter.string(fromByteCount: update.asset.size, countStyle: .file)
-        let date = update.updatedAt?.formatted(date: .abbreviated, time: .shortened) ?? "更新时间未知"
-        LabeledContent("官方完整包", value: "\(update.release) · \(date) · \(size)")
-        Button("下载并安装更新") { model.installRimeIce(update: update) }
-          .disabled(model.busy || model.loadFailed || !model.inputReady)
-      }
-      Button("在访达查看历史备份…", action: model.revealRimeIceHistory)
-        .disabled(model.busy)
-      Text("安装后可在上方选择雾凇拼音；个人词库、快捷短语和已启用的简体语言模型会一同使用。")
-        .font(.caption).foregroundStyle(.secondary)
+    GroupBox("完整方案") {
+      VStack(alignment: .leading, spacing: 12) {
+        Text("包含简体词库、中英混输、拆字反查、拼写纠错和日期等扩展。安装时需要联网，也可以从本机文件夹导入。")
+          .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        if let asset = model.settings.rimeIce {
+          Divider()
+          LabeledContent("已安装版本", value: asset.version)
+          Text("\(asset.source) · \(asset.files.count) 个资源文件")
+            .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+        }
+        HStack {
+          if model.settings.rimeIce == nil {
+            Button("下载并启用雾凇") { model.installRimeIce(activate: true) }.buttonStyle(.borderedProminent)
+            Button("仅下载安装") { model.installRimeIce() }
+          } else {
+            if model.saved.schema == "rime_ice" {
+              Label("已选用", systemImage: "checkmark.circle.fill").foregroundStyle(.secondary)
+            } else {
+              Button("使用雾凇拼音", action: model.selectInstalledIce).buttonStyle(.borderedProminent)
+            }
+            Button("检查雾凇更新", action: model.checkRimeIceUpdate)
+          }
+          Spacer()
+          Link("上游项目", destination: URL(string: "https://github.com/iDvel/rime-ice")!)
+        }.disabled(blocked)
+        if model.isDirty { Text("请先保存设置，再安装或更新方案。").font(.callout).foregroundStyle(.secondary) }
+        if let update = model.pendingRimeIceUpdate {
+          let size = ByteCountFormatter.string(fromByteCount: update.asset.size, countStyle: .file)
+          let date = update.updatedAt?.formatted(date: .abbreviated, time: .shortened) ?? "更新时间未知"
+          Divider()
+          LabeledContent("官方完整包", value: "\(update.release) · \(date) · \(size)")
+          Button("下载并安装更新") { model.installRimeIce(update: update) }.disabled(blocked)
+        }
+      }.padding(8)
     }
+    GroupBox("本地管理") {
+      VStack(spacing: 6) {
+        SettingsRow(title: "从完整方案文件夹导入", note: "请选择包含 rime_ice.schema.yaml 的文件夹。") {
+          Button("选择文件夹…", action: model.chooseRimeIceFolder).disabled(blocked)
+        }
+        Divider()
+        SettingsRow(title: "雾凇历史备份") {
+          Button("在访达中查看", action: model.revealRimeIceHistory)
+        }
+      }
+    }
+    Text("安装后可在“输入方案”中切换到雾凇，沿用个人词库、快捷短语和已启用的简体语言模型。")
+      .font(.callout).foregroundStyle(.secondary)
   }
 }

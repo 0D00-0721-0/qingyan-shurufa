@@ -8,10 +8,10 @@ struct QingTypeSettingsApp: App {
   @StateObject private var model = SettingsModel()
   var body: some Scene {
     WindowGroup("清言设置") {
-      SettingsView(model: model).frame(minWidth: 760, minHeight: 560)
+      SettingsView(model: model).frame(minWidth: 770, minHeight: 560)
     }
     .windowResizability(.contentMinSize)
-    .defaultSize(width: 820, height: 620)
+    .defaultSize(width: 880, height: 684)
     .commands { CommandGroup(replacing: .newItem) {} }
   }
 }
@@ -19,7 +19,7 @@ struct QingTypeSettingsApp: App {
 @MainActor
 final class SettingsModel: ObservableObject {
   @Published var sampleText = ""
-  @Published var section: SettingsSection? = .welcome
+  @Published var section: SettingsSection = .welcome
   @Published var settings = QingTypeSettings()
   @Published var saved = QingTypeSettings()
   @Published var message: String?
@@ -30,11 +30,21 @@ final class SettingsModel: ObservableObject {
   @Published var installedVersion: String?
   @Published var installationStatus: QingTypeInstallationStatus?
   @Published var inputEnabled = false
+  @Published var inputSelected = false
   @Published var uninstallDecision: QingTypeUninstallDecision = .checking
   var uninstallRefreshGeneration = 0
+  enum TransferStopAction {
+    case pause
+    case cancelAndClear
+  }
+
   @Published var transferProgress: QingTypeTransferProgress?
   @Published var canCancelDownload = false
   @Published var checkingComponentUpdate = false
+  private var transferSessionID = UUID()
+  private var activeTransferSHA256: String?
+  private var transferStopAction: TransferStopAction = .pause
+  private(set) var lastTransferReceived: Int64 = 0
   @Published var pendingRimeIceUpdate: QingTypeRimeIceUpdate?
   @Published var learningSummary = "正在读取本机学习数据…"
   @Published var maintenance = QingTypeMaintenancePreferences()
@@ -53,9 +63,7 @@ final class SettingsModel: ObservableObject {
       }
     }
     catch { loadFailed = true; failed = true; message = "无法读取设置：\(error.localizedDescription)" }
-    refreshRuntimeModelStatus()
     refreshInstallation()
-    refreshModelFileStates()
     do {
       maintenance = try .load()
       if try ProgramMaintenanceService.pendingUpdate() != nil { completePendingAppUpdate() }
@@ -70,19 +78,31 @@ final class SettingsModel: ObservableObject {
 
   /// Hashing a model is expensive (hundreds of MB), so it never runs from a
   /// SwiftUI body: the result is cached and refreshed in the background.
+  private var modelCheck: Task<Void, Never>?
+  private var checkingModels: [GrammarAsset]?
   func refreshModelFileStates() {
     let models = settings.models
+    guard models != checkingModels else { return }
+    modelCheck?.cancel()
+    checkingModels = models
     let directory = QingTypePaths.userDirectory
-    Task.detached {
+    modelCheck = Task.detached(priority: .utility) {
       var states: [String: QingTypeModelFileState] = [:]
-      for model in models { states[model.id] = QingTypeContent.modelFileState(model, in: directory) }
+      for model in models {
+        guard !Task.isCancelled else { return }
+        states[model.id] = QingTypeContent.modelFileState(model, in: directory)
+      }
       let result = states
-      await MainActor.run { self.modelFileStates = result }
+      await MainActor.run {
+        guard !Task.isCancelled else { return }
+        self.checkingModels = nil
+        self.modelFileStates = result
+      }
     }
   }
   var inputReady: Bool {
-    guard inputEnabled, let installedVersion, let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else { return false }
-    return installedVersion.compare(current, options: .numeric) != .orderedAscending
+    guard inputEnabled, installAction != .repair, let installedVersion, let current = QingTypeAppVersion.current else { return false }
+    return installationStatus?.state != .installedOlderVersion && installedVersion.compare(current.number, options: .numeric) != .orderedAscending
   }
   var deploymentIsCurrent: Bool {
     guard let deployment, !isDirty else { return false }
@@ -157,6 +177,81 @@ final class SettingsModel: ObservableObject {
     }
   }
 
+  func beginTransfer(totalBytes: Int64? = nil, sha256: String? = nil, message: String) -> UUID {
+    let id = UUID()
+    transferSessionID = id
+    activeTransferSHA256 = sha256
+    transferStopAction = .pause
+    lastTransferReceived = 0
+    checkingComponentUpdate = false
+    canCancelDownload = true
+    self.message = message
+    if let totalBytes, totalBytes > 0 {
+      transferProgress = QingTypeTransferProgress(received: 0, total: totalBytes)
+    } else {
+      transferProgress = nil
+    }
+    return id
+  }
+
+  func updateTransferProgress(_ progress: QingTypeTransferProgress, sessionID: UUID, message: String? = nil) {
+    guard canCancelDownload, transferSessionID == sessionID else { return }
+    if let current = transferProgress,
+       progress.total == current.total,
+       progress.received < current.received,
+       !(progress.resumedBytes == 0 && current.resumedBytes > 0) {
+      return
+    }
+    transferProgress = progress
+    lastTransferReceived = max(lastTransferReceived, progress.received)
+    if let message { self.message = message }
+  }
+
+  func pauseDownload() {
+    transferStopAction = .pause
+    componentTask?.cancel()
+  }
+
+  func cancelAndClearDownload() {
+    transferStopAction = .cancelAndClear
+    componentTask?.cancel()
+  }
+
+  func handleCancelledTransfer(
+    checkMessage: String,
+    pausedMessage: String = "已暂停下载，当前输入设置保持不变。",
+    pausedWithProgressMessage: String = "已暂停下载，已保存当前进度，下次可继续下载。",
+    clearedMessage: String = "已取消下载并清除缓存，当前输入设置保持不变。"
+  ) {
+    if checkingComponentUpdate {
+      message = checkMessage
+      return
+    }
+    if transferStopAction == .cancelAndClear {
+      if let sha256 = activeTransferSHA256 {
+        do {
+          try QingTypeDownloads.clearDownloadCache(sha256: sha256)
+          message = clearedMessage
+        } catch {
+          failed = true
+          message = "已取消下载，但清理临时缓存失败：\(error.localizedDescription)"
+        }
+      } else {
+        message = clearedMessage
+      }
+      return
+    }
+    message = lastTransferReceived > 0 ? pausedWithProgressMessage : pausedMessage
+  }
+
+  func endTransfer() {
+    transferSessionID = UUID()
+    activeTransferSHA256 = nil
+    transferStopAction = .pause
+    canCancelDownload = false
+    transferProgress = nil
+  }
+
   func previewSystemCandidates() {
     let task = Process()
     task.executableURL = DeploymentService.inputMethodURL().appendingPathComponent("Contents/MacOS/QingType")
@@ -172,107 +267,46 @@ final class SettingsModel: ObservableObject {
     } catch { failed = true; message = error.localizedDescription }
   }
 
-  var installed: Bool {
-    FileManager.default.fileExists(atPath: FileManager.default.homeDirectoryForCurrentUser
-      .appendingPathComponent("Library/Input Methods/QingType.app").path)
-  }
-}
-
-enum SettingsSection: String, CaseIterable, Identifiable {
-  case welcome = "开始使用", input = "输入", appearance = "外观", personal = "个人词库", learning = "自动学习", dictionaries = "导入词库", models = "语言模型", phrases = "快捷短语", maintenance = "维护与更新", about = "关于与安装"
-  var id: String { rawValue }
-  var icon: String {
-    switch self {
-    case .welcome: return "hand.wave"
-    case .input: return "keyboard"
-    case .appearance: return "textformat.size"
-    case .personal: return "text.book.closed"
-    case .learning: return "clock.arrow.circlepath"
-    case .maintenance: return "wrench.and.screwdriver"
-    case .dictionaries: return "books.vertical"
-    case .models: return "brain"
-    case .phrases: return "text.bubble"
-    case .about: return "info.circle"
-    }
-  }
 }
 
 struct SettingsView: View {
   @ObservedObject var model: SettingsModel
-  private var section: SettingsSection? { model.section }
 
   var body: some View {
-    NavigationSplitView {
-      List(SettingsSection.allCases, selection: $model.section) { item in
-        Label(item.rawValue, systemImage: item.icon).tag(item)
-      }
-      .navigationSplitViewColumnWidth(180)
-      .safeAreaInset(edge: .bottom) {
-        HStack(spacing: 10) {
-          Image(systemName: "character.bubble.fill").font(.title2).foregroundStyle(.tint)
-          VStack(alignment: .leading, spacing: 3) {
-            Text("清言").font(.headline)
-            Text("QingType").font(.caption).foregroundStyle(.secondary)
-          }
-          Spacer()
-        }.padding(16)
-      }
-    } detail: {
+    HStack(spacing: 0) {
+      SettingsSidebar(selection: $model.section)
+      Divider()
       VStack(spacing: 0) {
-        ScrollView {
-          VStack(alignment: .leading, spacing: 22) {
-            VStack(alignment: .leading, spacing: 6) {
-              Text((section ?? .input).rawValue).font(.system(size: 27, weight: .bold, design: .rounded))
-              Text(subtitle).foregroundStyle(.secondary)
-            }
-            .padding(.top, 6)
-            Group {
-              switch section ?? .input {
-              case .welcome: WelcomePage(model: model)
-              case .input: inputPage
-              case .appearance: appearancePage
-              case .personal: PersonalDictionaryPage(model: model)
-              case .learning: LearningPage(model: model)
-              case .maintenance: MaintenancePage(model: model)
-              case .dictionaries: dictionariesPage
-              case .models: modelsPage
-              case .phrases: phrasesPage
-              case .about: aboutPage
+        GeometryReader { viewport in
+          let compact = viewport.size.height < 575
+          ScrollView {
+            VStack(alignment: .leading, spacing: compact ? 13 : 19) {
+              if model.section != .welcome {
+                Text(model.section.rawValue).font(.system(size: 23, weight: .bold)).accessibilityAddTraits(.isHeader)
               }
-            }.disabled(section != .welcome && section != .about && section != .maintenance && (!model.inputReady || model.busy))
-          }.padding(28).frame(maxWidth: 780, alignment: .leading)
+              if model.section.requiresInput && !model.inputReady {
+                GroupBox {
+                  SettingsRow(title: "需要先启用清言", note: "在“开始使用”中安装或启用输入法，再回来调整设置。") {
+                    Button("开始使用") { model.section = .welcome }
+                  }
+                }
+              } else {
+                page.disabled(model.section.requiresInput && (model.busy || model.loadFailed))
+              }
+            }
+            .padding(.horizontal, 26).padding(.vertical, compact ? 14 : 26)
+            .frame(maxWidth: 794, alignment: .leading)
+            .frame(maxWidth: .infinity)
+          }
+          .id(model.section)
         }
         Divider()
-        if model.canCancelDownload {
-          HStack {
-            if let progress = model.transferProgress {
-              ProgressView(value: progress.fraction)
-              Text("\(ByteCountFormatter.string(fromByteCount: progress.received, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: progress.total, countStyle: .file))")
-                .font(.caption).monospacedDigit().foregroundStyle(.secondary)
-            } else { Spacer() }
-            Button(model.checkingComponentUpdate ? "取消检查" : "取消下载") { model.componentTask?.cancel() }
-          }.padding(.horizontal, 16).padding(.top, 10)
-        }
-        HStack {
-          if model.busy { ProgressView().controlSize(.small) }
-          if model.isDirty && !model.failed && !model.busy {
-            Text("有未保存的更改").font(.callout).foregroundStyle(.secondary)
-          } else if let message = model.message {
-            Label(message, systemImage: model.failed ? "exclamationmark.circle" : "checkmark.circle")
-              .font(.callout).foregroundStyle(model.failed ? Color.red : Color.secondary)
-              .textSelection(.enabled)
-          } else {
-            Text(model.isDirty ? "有未保存的更改" : "输入由本地 Rime 引擎处理")
-              .font(.callout).foregroundStyle(.secondary)
-          }
-          Spacer(minLength: 12)
-          Button("保存并应用", action: model.save)
-            .buttonStyle(.borderedProminent).keyboardShortcut("s", modifiers: .command)
-            .disabled(model.loadFailed || model.busy || !model.inputReady)
-        }.padding(16)
+        SettingsFooter(model: model)
       }
+      .background(.primary.opacity(0.025))
       .background(Color(nsColor: .windowBackgroundColor))
     }
+    .groupBoxStyle(SettingsBoxStyle())
     .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
       model.refreshRuntimeModelStatus()
       model.refreshUninstallState()
@@ -283,82 +317,29 @@ struct SettingsView: View {
       model.refreshUninstallState()
     }
     .onChange(of: model.section) { _, section in
-      if section == .models || section == .welcome { model.refreshModelFileStates() }
+      if section == .models || section == .welcome {
+        model.refreshRuntimeModelStatus()
+        model.refreshModelFileStates()
+      }
     }
   }
 
-  private var subtitle: String {
-    switch section ?? .input {
-    case .welcome: return "先开始输入，再选择适合自己的增强组件。"
-    case .input: return "选好输入习惯，安心写下每一句。"
-    case .appearance: return "候选窗随系统明暗模式与高亮颜色变化。"
-    case .personal: return "管理词语、拼音和词频，保存后参与日常输入。"
-    case .learning: return "保留选词习惯，管理学习记录与备份。"
-    case .maintenance: return "获取新版清言，或保留数据安全卸载。"
-    case .dictionaries: return "添加专业词与个人词库，让输入更懂你的用词。"
-    case .models: return "使用万象等本地语言模型，参与整句候选排序。"
-    case .phrases: return "用一小段字母，输入经常说的话。"
-    case .about: return "基于 Rime 与鼠须管构建的开源 Mac 输入法。"
+  @ViewBuilder private var page: some View {
+    switch model.section {
+    case .welcome: WelcomePage(model: model)
+    case .input: InputPage(model: model)
+    case .appearance: AppearancePage(model: model)
+    case .fuzzy: FuzzyPinyinSection(settings: $model.settings.fuzzyPinyin)
+    case .personal: PersonalDictionaryPage(model: model)
+    case .phrases: phrasesPage
+    case .dictionaries: dictionariesPage
+    case .learning: LearningPage(model: model)
+    case .ice: RimeIceSection(model: model)
+    case .models: modelsPage
+    case .maintenance: MaintenancePage(model: model)
+    case .about: aboutPage
     }
   }
-
-  private var inputPage: some View {
-    Form {
-      Section("拼音方案") {
-        Picker("输入方案", selection: $model.settings.schema) {
-          Text("全拼 · 简体中文").tag("luna_pinyin_simp")
-          Text("全拼 · 繁体中文").tag("luna_pinyin")
-          Text("小鹤双拼 · 简体中文").tag("qingtype_double_pinyin")
-          if model.settings.rimeIce != nil { Text("雾凇拼音 · 简体中文").tag("rime_ice") }
-        }
-        Stepper("每页候选数：\(model.settings.pageSize)", value: $model.settings.pageSize, in: 3...9)
-      }
-      FuzzyPinyinSection(settings: $model.settings.fuzzyPinyin)
-      RimeIceSection(model: model)
-      Section("试打") {
-        TextField("切换到清言，在这里输入拼音", text: $model.sampleText, axis: .vertical)
-          .lineLimit(2...4).accessibilityLabel("试打输入框")
-        Text("请先在系统输入菜单中选择清言。这里的文字只用于试打，不会保存。")
-          .font(.caption).foregroundStyle(.secondary)
-      }
-      Section("按键习惯") {
-        Toggle("按 Shift 切换中英文", isOn: $model.settings.useShift)
-        Text("空格确认候选，数字键选词；减号与等号翻页。")
-          .font(.callout).foregroundStyle(.secondary)
-      }
-    }.formStyle(.grouped).fixedSize(horizontal: false, vertical: true)
-  }
-
-  private var appearancePage: some View {
-    VStack(alignment: .leading, spacing: 18) {
-      if model.settings.useSystemCandidates {
-        GroupBox {
-          VStack(alignment: .leading, spacing: 12) {
-            Label("原生样式候选窗", systemImage: "macwindow").font(.headline)
-            Text("单行与展开网格使用同一个 AppKit 窗口，随系统调整明暗与高亮颜色。")
-              .font(.callout).foregroundStyle(.secondary)
-            Button("前往试打") { model.section = .input }
-          }.frame(maxWidth: .infinity, alignment: .leading).padding(10)
-        }
-      } else { CandidatePreview(settings: model.settings) }
-      Form {
-        Section("候选窗") {
-          Toggle("使用原生样式候选窗", isOn: $model.settings.useSystemCandidates)
-          Picker("排列", selection: $model.settings.layout) {
-            Text("横排").tag("linear")
-            Text("竖排").tag("stacked")
-          }.pickerStyle(.segmented)
-          Stepper("候选字号：\(model.settings.fontSize)", value: $model.settings.fontSize, in: 12...32)
-          if !model.settings.useSystemCandidates {
-            Toggle("在文稿中显示正在输入的拼音", isOn: $model.settings.inlinePreedit)
-          }
-        }
-      }.formStyle(.grouped).fixedSize(horizontal: false, vertical: true)
-      Text(model.settings.useSystemCandidates ? "原生样式候选窗在文稿中显示正在输入的拼音。保存后切换到清言即可试打。" : "上方为自定义候选窗示意，实际效果请在输入框中验证。")
-        .font(.caption).foregroundStyle(.secondary)
-    }
-  }
-
   private var dictionariesPage: some View {
     VStack(alignment: .leading, spacing: 18) {
       GroupBox("基础词库") {
@@ -392,40 +373,44 @@ struct SettingsView: View {
 
   private var modelsPage: some View {
     VStack(alignment: .leading, spacing: 18) {
-      WanxiangCard(model: model)
-      GroupBox("语言模型") {
+      GroupBox("本地模型") {
         VStack(alignment: .leading, spacing: 14) {
+          HStack {
+            Text("当前选择").fontWeight(.medium)
+            Spacer()
+            SettingsBadge(status: model.modelStatus)
+          }
           Picker("当前模型", selection: Binding(
             get: { model.settings.activeModelID ?? "" },
             set: { model.settings.activeModelID = $0.isEmpty ? nil : $0 })) {
               Text("不使用模型").tag("")
               ForEach(model.settings.models) { asset in Text(asset.name).tag(asset.id) }
-            }
+            }.labelsHidden()
           if let asset = model.settings.activeModel {
-            Text("\(ByteCountFormatter.string(fromByteCount: asset.byteCount, countStyle: .file)) · \(asset.variant == "hant" ? "繁体中文" : asset.variant == "hans" ? "简体中文" : "自定义模型") · 本地运行")
+            Text("\(ByteCountFormatter.string(fromByteCount: asset.byteCount, countStyle: .file)) · \(asset.variant == "hant" ? "繁体中文" : asset.variant == "hans" ? "简体中文" : "自定义模型")")
               .font(.callout).foregroundStyle(.secondary)
             if let state = model.modelFileStates[asset.id], state != .present {
               Label("模型文件缺失或已损坏，请重新导入或检查模型更新。", systemImage: "exclamationmark.triangle.fill")
                 .font(.callout).foregroundStyle(.orange)
             }
           }
-          Button("导入模型…", systemImage: "square.and.arrow.down") { model.chooseImport(model: true) }
-            .disabled(model.busy)
-          if FileManager.default.fileExists(atPath: model.existingWanxiang.path) {
-            Button("从现有 Rime 导入万象模型") { model.importFiles([model.existingWanxiang], model: true) }
-              .disabled(model.busy)
+          Divider()
+          HStack(spacing: 10) {
+            Button("导入 .gram 文件…", systemImage: "square.and.arrow.down") { model.chooseImport(model: true) }
+            if FileManager.default.fileExists(atPath: model.existingWanxiang.path) {
+              Button("从现有 Rime 导入万象") { model.importFiles([model.existingWanxiang], model: true) }
+            }
           }
+          Text("模型的简繁体应与输入方案一致。更换后请保存并应用。").font(.callout).foregroundStyle(.secondary)
         }.frame(maxWidth: .infinity, alignment: .leading).padding(10)
       }
-      Text("支持 Rime 的 .gram 模型。简体模型应配合简体输入方案；模型文件导入后，需要重新部署并由引擎加载才能生效。")
-        .font(.callout).foregroundStyle(.secondary)
-      Link("万象模型项目", destination: URL(string: "https://github.com/amzxyz/RIME-LMDG")!)
+      WanxiangCard(model: model)
       deploymentStatus
     }
   }
 
   private var deploymentStatus: some View {
-    GroupBox("应用状态") {
+    GroupBox("上次部署") {
       VStack(alignment: .leading, spacing: 10) {
         if let warning = model.runtimeModelWarning {
           Label("最近一次输入服务启动：\(warning)", systemImage: "exclamationmark.triangle.fill")
@@ -434,7 +419,7 @@ struct SettingsView: View {
         if let report = model.deployment, model.deploymentIsCurrent {
           Label(report.message, systemImage: report.success ? "checkmark.circle.fill" : "exclamationmark.circle")
             .foregroundStyle(report.success ? Color.secondary : Color.orange)
-          Text("上次检查：\(report.completedAt.formatted(date: .abbreviated, time: .shortened))")
+          Text(report.completedAt.formatted(date: .abbreviated, time: .shortened))
             .font(.caption).foregroundStyle(.secondary)
           Button("查看部署日志") { NSWorkspace.shared.open(URL(fileURLWithPath: report.logDirectory)) }
         } else {
@@ -450,12 +435,9 @@ struct SettingsView: View {
       Text("编码使用小写英文字母，例如输入“jj”得到“继续加油”。")
         .font(.callout).foregroundStyle(.secondary)
       if model.settings.phrases.isEmpty {
-        VStack(spacing: 10) {
-          Image(systemName: "text.badge.plus").font(.largeTitle).foregroundStyle(.secondary)
-          Text("添加你的第一条短语").font(.headline)
-          Text("常用句、地址和专业术语都可以放在这里。")
-            .font(.callout).foregroundStyle(.secondary)
-        }.frame(maxWidth: .infinity).padding(.vertical, 32)
+        SettingsEmptyState(item: .phrases, title: "添加第一条快捷短语", note: "常用句、地址和专业术语都可以放在这里。") {
+          Button("添加短语", systemImage: "plus", action: addPhrase).buttonStyle(.borderedProminent)
+        }
       }
       ForEach($model.settings.phrases) { $phrase in
         HStack(alignment: .top) {
@@ -468,38 +450,39 @@ struct SettingsView: View {
             .buttonStyle(.borderless).help("删除短语").accessibilityLabel("删除短语")
         }.textFieldStyle(.roundedBorder)
       }
-      Button("添加短语", systemImage: "plus") {
-        model.settings.phrases.append(QuickPhrase(code: "", text: ""))
+      if !model.settings.phrases.isEmpty {
+        Button("添加短语", systemImage: "plus", action: addPhrase)
       }
     }
+  }
+
+  private func addPhrase() {
+    model.settings.phrases.append(QuickPhrase(code: "", text: ""))
   }
 
   private var aboutPage: some View {
     VStack(alignment: .leading, spacing: 20) {
       HStack(spacing: 16) {
-        Image(systemName: "character.bubble.fill").font(.system(size: 44)).foregroundStyle(.tint)
-        VStack(alignment: .leading, spacing: 5) {
+        QingTypeMark(size: 54)
+        VStack(alignment: .leading, spacing: 6) {
           Text("清言输入法").font(.title2.bold())
-          Text("\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "版本未知")")
-            .foregroundStyle(.secondary)
+          Text("QingType · \(QingTypeAppVersion.current?.display ?? "版本未知")").foregroundStyle(.secondary)
         }
-      }
-      GroupBox("启用输入法") {
-        VStack(alignment: .leading, spacing: 12) {
-          Label(model.installed ? "已安装到当前用户的输入法目录" : "尚未安装输入法程序",
-                systemImage: model.installed ? "checkmark.circle.fill" : "circle.dashed")
-          Text(model.installed
-            ? "打开系统设置，在“键盘 → 文本输入 → 编辑”中添加“清言”。如果没有出现，请注销后重新登录。"
-            : "前往“开始使用”，点击“安装并启用清言”。")
-            .font(.callout).foregroundStyle(.secondary)
-          Button("打开键盘设置") {
-            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension")!)
+      }.frame(maxWidth: .infinity, alignment: .leading).padding(22)
+        .background { QingTypeLandscape() }
+        .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+      GroupBox("安装信息") {
+        VStack(spacing: 7) {
+          SettingsRow(title: "输入服务", note: model.installedVersion.map { "已安装 " + $0 } ?? "未检测到可用的输入服务") {
+            Button("打开键盘设置", action: model.openKeyboardSettings)
           }
-        }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
+          Divider()
+          SettingsLink(model: model, item: .maintenance, note: "检查应用更新、导出诊断或反馈问题")
+        }
       }
       GroupBox("配置与词库") {
         VStack(alignment: .leading, spacing: 10) {
-          Text("配置保存在 ~/Library/QingType。每次保存会备份上一次设置；快捷短语与用户词频均保留在本机。")
+          Text("配置保存在 ~/Library/QingType。更改前会备份旧设置，快捷短语与用户词频保留在本机。")
             .font(.callout).foregroundStyle(.secondary)
           Button("打开配置文件夹", action: model.showFolder)
         }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
@@ -510,50 +493,122 @@ struct SettingsView: View {
   }
 }
 
-struct CandidatePreview: View {
-  var settings: QingTypeSettings
-  private let candidates = ["你好", "拟好", "你", "呢", "泥"]
-  var body: some View {
-    VStack(alignment: .leading, spacing: 16) {
-      HStack {
-        Text("候选窗预览").font(.caption).foregroundStyle(.secondary)
-        Spacer()
-        Text("ni hao").font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
-      }
-      VStack(alignment: .leading, spacing: 8) {
-        if !settings.inlinePreedit {
-          Text("ni hao").font(.system(size: CGFloat(settings.fontSize))).foregroundStyle(.secondary).padding(.horizontal, 8)
-        }
-        if settings.layout == "linear" {
-          ViewThatFits(in: .horizontal) {
-            HStack(spacing: 4) { ForEach(0..<min(settings.pageSize, 5), id: \.self) { candidate($0) } }
-            HStack(spacing: 4) { ForEach(0..<3, id: \.self) { candidate($0) } }
-          }
-        } else {
-          VStack(alignment: .leading, spacing: 4) {
-            ForEach(0..<min(settings.pageSize, 5), id: \.self) { candidate($0) }
-          }
-        }
-      }
-      .padding(6).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
-      .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.quaternary, lineWidth: 0.5))
-      .shadow(color: .black.opacity(0.10), radius: 12, y: 4)
-      .frame(maxWidth: .infinity, minHeight: 100, alignment: .center)
-    }
-    .padding(18)
-    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 14))
-    .accessibilityElement(children: .combine)
+private struct SettingsFooter: View {
+  @ObservedObject var model: SettingsModel
+  @State private var confirmRevert = false
+  @State private var confirmCancelAndClear = false
+
+  private var cachedBytesForPrompt: Int64 {
+    max(model.transferProgress?.received ?? 0, model.lastTransferReceived)
   }
 
-  private func candidate(_ index: Int) -> some View {
-    HStack(spacing: 7) {
-      Text("\(index + 1)").font(.system(size: CGFloat(max(11, settings.fontSize - 5))))
-        .opacity(index == 0 ? 0.8 : 0.55)
-      Text(candidates[index]).font(.system(size: CGFloat(settings.fontSize)))
+  private func requestCancelAndClear() {
+    if cachedBytesForPrompt > 0 {
+      confirmCancelAndClear = true
+    } else {
+      model.cancelAndClearDownload()
     }
-    .padding(.horizontal, 9).padding(.vertical, 5)
-    .foregroundStyle(index == 0 ? Color(nsColor: .alternateSelectedControlTextColor) : Color.primary)
-    .background(index == 0 ? Color(nsColor: .selectedContentBackgroundColor) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 6))
+  }
+
+  var body: some View {
+    VStack(spacing: 9) {
+      if model.canCancelDownload {
+        if model.checkingComponentUpdate {
+          HStack(spacing: 10) {
+            Spacer()
+            Button("取消检查") { model.pauseDownload() }
+              .controlSize(.small)
+          }
+        } else if let progress = model.transferProgress {
+          VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+              ProgressView(value: progress.fraction, total: 1)
+                .progressViewStyle(.linear)
+                .frame(maxWidth: .infinity)
+              Text("\(Int((progress.fraction * 100).rounded(.down)))%")
+                .font(.caption.weight(.medium)).monospacedDigit().foregroundStyle(.secondary)
+                .frame(minWidth: 34, alignment: .trailing)
+              Button("暂停下载") { model.pauseDownload() }
+                .controlSize(.small)
+                .help("暂停下载并保留当前进度，下次可继续下载")
+              Button("取消并清除", action: requestCancelAndClear)
+                .controlSize(.small)
+                .help("取消下载并清除已下载的临时缓存")
+            }
+            HStack(spacing: 8) {
+              Text(progress.sizeSummary)
+              Spacer(minLength: 8)
+              Text(progress.transferSummary)
+            }
+            .font(.caption).monospacedDigit().foregroundStyle(.secondary)
+            .lineLimit(1)
+          }
+        } else {
+          HStack(spacing: 8) {
+            ProgressView()
+              .progressViewStyle(.linear)
+              .frame(maxWidth: .infinity)
+            Button("暂停下载") { model.pauseDownload() }
+              .controlSize(.small)
+              .help("暂停下载并保留当前进度，下次可继续下载")
+            Button("取消并清除", action: requestCancelAndClear)
+              .controlSize(.small)
+              .help("取消下载并清除已下载的临时缓存")
+          }
+        }
+      }
+      HStack(spacing: 12) {
+        if model.busy {
+          ProgressView().controlSize(.small)
+          Text(model.message ?? "正在处理…")
+        } else if model.failed, let message = model.message {
+          Label(message, systemImage: "exclamationmark.circle.fill").foregroundStyle(Color.red).textSelection(.enabled)
+        } else if model.isDirty {
+          Label("有未保存的更改", systemImage: "pencil.circle.fill")
+        } else if let message = model.message {
+          Label(message, systemImage: "info.circle").textSelection(.enabled)
+        } else {
+          Label("输入与学习数据保存在本机", systemImage: "lock")
+        }
+        Spacer(minLength: 0)
+        if model.isDirty {
+          Button("撤销更改") { confirmRevert = true }
+            .disabled(model.loadFailed || model.busy)
+        }
+        Button("保存并应用", action: model.save)
+          .buttonStyle(.borderedProminent).keyboardShortcut("s", modifiers: .command)
+          .disabled(model.loadFailed || model.busy || !model.inputReady)
+          .help("保存设置并重新部署输入法 (⌘S)")
+      }.font(.callout).controlSize(.regular)
+    }
+    .padding(.horizontal, 22).padding(.vertical, 13)
+    .background(.bar)
+    .onChange(of: model.canCancelDownload) { _, active in
+      if !active { confirmCancelAndClear = false }
+    }
+    .alert("取消下载并清除缓存？", isPresented: $confirmCancelAndClear) {
+      Button("继续下载", role: .cancel) {}
+      Button("暂停下载（保留进度）") {
+        guard model.canCancelDownload, !model.checkingComponentUpdate else { return }
+        model.pauseDownload()
+      }
+      Button("取消并清除缓存", role: .destructive) {
+        guard model.canCancelDownload, !model.checkingComponentUpdate else { return }
+        model.cancelAndClearDownload()
+      }
+    } message: {
+      Text("将停止当前下载并删除已缓存的 \(QingTypeTransferProgress.formatBytes(cachedBytesForPrompt)) 临时文件，下次需要重新下载。")
+    }
+    .alert("撤销所有未保存的更改？", isPresented: $confirmRevert) {
+      Button("取消", role: .cancel) {}
+      Button("撤销更改", role: .destructive) {
+        model.settings = model.saved
+        model.failed = false
+        model.message = nil
+        model.refreshModelFileStates()
+      }
+    } message: {
+      Text("所有页面将恢复到上次保存的设置，未保存的词条和短语也会丢失。")
+    }
   }
 }
