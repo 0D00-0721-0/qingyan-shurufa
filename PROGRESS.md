@@ -2,6 +2,17 @@
 
 更新时间：2026-12-25（Asia/Shanghai）。目标/边界见 AGENTS.md，验收标准见 ROADMAP.md。
 
+## 0.6.7 预览版发布与最低目标升级至 macOS 26.0（2026-12-25）
+
+- 12 月 12 日至 25 日累积的 56 项本地改动拆分为 5 个主题提交并推送（`4e637d4`–`72c1a0f`）；本机 `./scripts/build-dev.sh` 与带 `build/rime-ice-fixture` 的 `./scripts/test.sh` 通过（845 项 PASS、0 FAIL/SKIP），[源码 CI 51770138502](https://github.com/0D00-0721-0/qingyan-shurufa/actions/runs/51770138502) 的 `macos-15` 与 `macos-26` 构建、回归、打包及 `DistributionTests.py` 全部通过。
+- 为兼容旧版无 `QingTypeReleaseTag` 的 `0.6.6` 直接在线检测升级，版本号升至 `0.6.7` 并提交 `daab9e2`（标签 `v0.6.7-preview.1`）。本地带 `QINGTYPE_RELEASE_TAG=v0.6.7-preview.1` 的干净构建、完整回归、DMG 打包及 `DistributionTests.py`（103 项包内离线引擎检查与 `workingTreeClean=true`）全部通过。
+- 云端 `Publish QingType preview` 任务因 GitHub `macos-15` 排队 15 分钟自动取消、`macos-26` 排队超时后按维护者决定取消等待，改为直接上传上述由干净标签 `daab9e2` 构建并校验的本地临时签名 DMG、SHA-256 与源码包，已发布至 [v0.6.7-preview.1](https://github.com/0D00-0721-0/qingyan-shurufa/releases/tag/v0.6.7-preview.1)。远端核对三份资产摘要一致：
+  - `QingType-0.6.7-arm64.dmg`（20,279,557 字节）：`aed181fa7d2d03253f959d59fddb5e3ada2600885583f801bda711befe876598`
+  - `QingType-0.6.7-arm64.dmg.sha256`：`8366fc19cee6fc9f1a0b4a82e773132dfe14551766144b52f521bf2281fd6899`
+  - `QingType-source.tar.gz`（781,074 字节）：`f62f687715a679a3fe67c462c96ec0c878533e19a48a58cd06eb74e862257580`
+- 发布后按维护者决策更新 `main` 基线：`fdeb9de` 移除 `macos-15` 运行器、`1ecba3e` 将最低部署目标升至 **macOS 26.0**（覆盖构建脚本、`dependencies/Package.swift`、`Info.plist`、构建溯源、分发/验收测试及文档）、`fa4fc25` 将 `qingtype-ci.yml` 改为仅在手动触发或 PR 时运行。macOS 26.0 目标已在本机完成 `./scripts/build-dev.sh`、完整 `./scripts/test.sh`、`./scripts/package-app.sh` 与 `tests/DistributionTests.py`（核对 `LSMinimumSystemVersion` 与 Mach-O `minos 26.0`、103 项包内离线引擎检查）验证。
+- 待验收项：公开包 `v0.6.7-preview.1` 的实际下载安装与旧版 `0.6.6` 在线升级验证、弱网跨次中断续传、macOS 26 实机与跨应用实体键盘输入验收；后续版本将面向 macOS 26.0+ 发布。
+
 ## 断点续传、分片并发下载与进度显示（2026-12-25，本地）
 
 - 定位并修复原下载流程的两个问题：`session.download(from:delegate:)` 只调用 `URLSessionTaskDelegate` 而不会回调 `URLSessionDownloadDelegate.didWriteData`，导致 `transferProgress` 始终为空、进度条无法显示；同时移除 `timeoutIntervalForResource = 1800` 的 30 分钟整体超时上限，改为 30 秒单请求空闲超时、45 秒停滞看门狗与分片自动重试续传。
