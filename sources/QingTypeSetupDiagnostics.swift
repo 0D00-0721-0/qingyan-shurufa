@@ -18,6 +18,21 @@ enum QingTypeSetupDiagnostics {
       }
       let settings = QingTypeSettings()
       try settings.save(to: root)
+      let first = SquirrelApplicationDelegate()
+      let second = SquirrelApplicationDelegate()
+      let time = Date(timeIntervalSince1970: 1_700_000_000)
+      try expect(!first.problematicLaunchDetected(in: root, now: time), "first launch needs no crash protection")
+      first.applicationWillTerminate(Notification(name: .init("test-termination")))
+      try expect(!second.problematicLaunchDetected(in: root, now: time.addingTimeInterval(0.25)),
+                 "a clean service exit allows immediate restart")
+      let interrupted = SquirrelApplicationDelegate()
+      try expect(interrupted.problematicLaunchDetected(in: root, now: time.addingTimeInterval(0.5)),
+                 "rapid relaunch without a clean exit still activates crash protection")
+      second.applicationWillTerminate(Notification(name: .init("test-termination")))
+      try expect(SquirrelApplicationDelegate().problematicLaunchDetected(in: root, now: time.addingTimeInterval(1)),
+                 "a late exit cannot erase a newer launch marker")
+      try expect(!SquirrelApplicationDelegate().problematicLaunchDetected(in: root, now: time.addingTimeInterval(4)),
+                 "an old crash marker expires")
       let report = try QingTypeMaintenance.deploy(api: api, directory: root)
       try expect(report.success && report.modelLanguage == nil, "factory profile deploys from bundled resources without optional downloads")
       api.initialize(nil); initialized = true
@@ -106,6 +121,18 @@ enum QingTypeSetupDiagnostics {
       api.join_maintenance_thread()
       try expect(QingTypeRuntimeModel.readStatus(in: root)?.message == nil, "normal startup clears the fallback warning")
       runtimeDelegate.shutdownRime()
+      // Simulate switching from a previously compiled model to model-free
+      // double pinyin. Do not ask Rime to load the synthetic model.
+      try compiledWithModel.write(to: compiledSchema, options: .atomic)
+      var switched = settings
+      switched.schema = "qingtype_double_pinyin"
+      try switched.save(to: root)
+      let switchedReport = try QingTypeMaintenance.deploy(api: api, directory: root)
+      try expect(switchedReport.success && !FileManager.default.fileExists(atPath: compiledSchema.path),
+                 "switching schema and disabling the model invalidates the previous managed model cache")
+      let normal = try QingTypeRuntimeModel.prepare(in: root)
+      try expect(normal.stagingDirectory == nil && normal.warning == nil,
+                 "a successful switch needs no private staging on the next launch")
       if let path = ProcessInfo.processInfo.environment["QINGTYPE_FACTORY_TEST_MODEL"] {
         var enhanced = settings
         let model = try QingTypeContent.importGrammar(from: URL(fileURLWithPath: path), into: root)
@@ -113,9 +140,18 @@ enum QingTypeSetupDiagnostics {
         try enhanced.save(to: root)
         let enhancedReport = try QingTypeMaintenance.deploy(api: api, directory: root)
         try expect(enhancedReport.success && enhancedReport.modelLanguage == model.language, "Wanxiang can deploy independently of Rime Ice")
+        let oldSchema = root.appendingPathComponent("build/qingtype_double_pinyin.schema.yaml")
+        var old = try Yams.load(yaml: String(contentsOf: oldSchema, encoding: .utf8)) as! [String: Any]
+        old["grammar"] = ["language": fixtureModel.language]
+        try Yams.dump(object: old).write(to: oldSchema, atomically: true, encoding: .utf8)
         try expect(runtimeDelegate.startRime(fullCheck: false, directory: root, logDirectory: root), "verified real model starts through the normal input-service entry")
         api.join_maintenance_thread()
         try expect(QingTypeRuntimeModel.readStatus(in: root)?.message == nil, "verified real model does not trigger a fallback warning")
+        var current = RimeConfig()
+        let currentOpen = api.schema_open(enhanced.schema, &current)
+        let active = currentOpen ? api.config_get_cstring(&current, "grammar/language").map { String(cString: $0) } : nil
+        if currentOpen { _ = api.config_close(&current) }
+        try expect(active == model.language, "the live engine retains Wanxiang alongside an obsolete inactive model cache")
         session = api.create_session(); _ = api.select_schema(session, enhanced.schema)
         for key in "nihao".utf8 { _ = api.process_key(session, Int32(key), 0) }
         try expect(QingTypeCandidateSource.read(api: api, session: session, startingAt: 0, limit: 64).contains { $0.text == "你好" }, "basic pinyin with only the optional model produces Chinese candidates")

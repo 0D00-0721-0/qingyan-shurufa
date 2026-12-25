@@ -466,6 +466,12 @@ final class QingTypeExpandedCandidates: NSPanel {
 
   override func orderOut(_ sender: Any?) {
     stopTransition()
+    // Invalidate retained controls and their number mapping across sessions.
+    cells = []
+    candidates = []
+    numberedCandidates = []
+    renderedCandidates = []
+    hasMoreCandidates = false
     super.orderOut(sender)
   }
 

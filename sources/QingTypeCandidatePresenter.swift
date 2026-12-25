@@ -9,6 +9,7 @@ final class QingTypeCandidatePresenter {
   private var candidates: [QingTypeCandidate] = []
   private var settings = QingTypeSettings()
   private var caretRect = NSRect.zero
+  private var awaitingCaret = false
   private var highlighted = 0
   private var engineHighlight = 0
   private var composition = ""
@@ -27,6 +28,14 @@ final class QingTypeCandidatePresenter {
 
   func update(candidates: [QingTypeCandidate], highlighted: Int, settings: QingTypeSettings, caretRect: NSRect, composition: String = "") {
     guard !candidates.isEmpty else { hide(); return }
+    guard QingTypeCandidatePlacement.isUsable(caretRect) else {
+      // A client can return an empty line rect while changing focus. The last
+      // layout belongs to a different selection, even if indices coincide.
+      hide()
+      awaitingCaret = true
+      return
+    }
+    awaitingCaret = false
     let resetSelection = self.candidates != candidates || engineHighlight != highlighted || self.composition != composition
     self.candidates = candidates
     self.settings = settings
@@ -35,7 +44,7 @@ final class QingTypeCandidatePresenter {
     if resetSelection {
       self.highlighted = candidates.contains(where: { $0.index == highlighted }) ? highlighted : candidates[0].index
     }
-    if QingTypeCandidatePlacement.isUsable(caretRect) { self.caretRect = caretRect }
+    self.caretRect = caretRect
     render()
   }
 
@@ -76,6 +85,10 @@ final class QingTypeCandidatePresenter {
   }
 
   func handleKey(code: UInt16, text: String?) -> Bool {
+    let number = text.flatMap { $0.count == 1 ? Int($0) : nil }.flatMap { (1...9).contains($0) ? $0 : nil }
+    // Pass Space through to Rime's current highlight. Never forward an
+    // invisible candidate number to the engine while waiting for placement.
+    if awaitingCaret { return number != nil }
     guard !candidates.isEmpty else { return false }
     switch code {
     case 53:
@@ -97,7 +110,7 @@ final class QingTypeCandidatePresenter {
       window.pickSelected()
     case 49: window.pickSelected()
     default:
-      guard let text, text.count == 1, let number = Int(text), (1...9).contains(number) else { return false }
+      guard let number else { return false }
       // Never let Rime select a hidden page entry after adaptive layout has
       // reduced the number of visible choices. Unavailable digits are ignored.
       _ = window.pickNumber(number)
@@ -109,8 +122,10 @@ final class QingTypeCandidatePresenter {
 
   func hide() {
     window.orderOut(nil)
+    awaitingCaret = false
     isExpanded = false
     candidates = []
+    composition = ""
     caretRect = .zero
   }
 }

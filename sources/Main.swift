@@ -296,6 +296,7 @@ struct SquirrelApp {
       withExtendedLifetime(server) { app.run() }
       print("QingType is quitting...")
       delegate.shutdownRime()
+      delegate.markCleanExit()
     }
     return
   }

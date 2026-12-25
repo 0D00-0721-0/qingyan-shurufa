@@ -36,6 +36,9 @@ struct QingTypeSettings: Codable, Equatable {
   var rimeIce: RimeIceAsset?
 
   var activeModel: GrammarAsset? { models.first { $0.id == activeModelID } }
+  var managedSchemaIDs: [String] {
+    ["luna_pinyin_simp", "luna_pinyin", "qingtype_double_pinyin"] + (rimeIce == nil ? [] : ["rime_ice"])
+  }
 
   init() {}
 
@@ -87,7 +90,7 @@ struct QingTypeSettings: Codable, Equatable {
     try QingTypePersonalDictionary.validate(personalWords)
     if let rimeIce { try QingTypeRimeIce.validate(rimeIce) }
     guard schema != "rime_ice" || rimeIce != nil else { throw SettingsError.invalid("请先安装完整雾凇方案，再选择雾凇拼音。") }
-    guard ["luna_pinyin_simp", "luna_pinyin", "qingtype_double_pinyin", "rime_ice"].contains(schema),
+    guard managedSchemaIDs.contains(schema),
           ["linear", "stacked"].contains(layout), (12...32).contains(fontSize),
           (3...9).contains(pageSize) else {
       throw SettingsError.invalid("设置值超出支持范围。")
@@ -178,7 +181,7 @@ struct QingTypeSettings: Codable, Equatable {
       iceDictionary["import_tables"] = personalTables + rimeIce.tables + dictionaries.filter(\.enabled).flatMap(\.tables)
       files[QingTypeRimeIce.dictionaryName + ".dict.yaml"] = Data((Self.managedHeader + "---\n" + (try Yams.dump(object: iceDictionary)) + "...\n").utf8)
     }
-    for schemaID in ["luna_pinyin_simp", "luna_pinyin", "qingtype_double_pinyin"] + (rimeIce == nil ? [] : ["rime_ice"]) {
+    for schemaID in managedSchemaIDs {
       let prism = "qingtype_" + schemaID
       var patch: [String: Any] = ["translator/dictionary": schemaID == "rime_ice" ? QingTypeRimeIce.dictionaryName : "qingtype_main", "translator/prism": prism,
                                    "translator/user_dict": schemaID == "rime_ice" ? "rime_ice" : "qingtype_main",
@@ -215,7 +218,8 @@ struct QingTypeSettings: Codable, Equatable {
 
   // All files are validated before writing. Restore previous contents if a write fails.
   // Refuse to replace a manually maintained patch without the management header.
-  func save(to directory: URL = QingTypePaths.userDirectory) throws {
+  func save(to directory: URL = QingTypePaths.userDirectory,
+            transactionBackup: (([String: Data]) throws -> Void)? = nil) throws {
     try QingTypePaths.checkDirectory(directory)
     let files = try generatedFiles()
     let manager = FileManager.default
@@ -245,9 +249,11 @@ struct QingTypeSettings: Codable, Equatable {
       let url = directory.appendingPathComponent(name)
       return (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
     }.sorted()
-    guard !changed.isEmpty else { return }
-    // Save a recovery copy of the last configuration before changing it.
-    if !previous.isEmpty {
+    // A deployment transaction owns the rollback snapshot, even on a
+    // redeploy. Standalone writes still need their own recovery copy.
+    if let transactionBackup {
+      try transactionBackup(previous)
+    } else if !changed.isEmpty && !previous.isEmpty {
       let backup = directory.appendingPathComponent("backups/\(UUID().uuidString)", isDirectory: true)
       try manager.createDirectory(at: backup, withIntermediateDirectories: true)
       for (name, data) in previous { try data.write(to: backup.appendingPathComponent(name), options: .atomic) }

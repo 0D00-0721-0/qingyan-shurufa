@@ -29,6 +29,41 @@ struct RuntimeModelTests {
     try Data("learning fixture".utf8).write(to: privateData)
     let normal = try QingTypeRuntimeModel.prepare(in: root)
     try expect(normal.stagingDirectory == nil, "valid model uses normal staging")
+    let inactive = root.appendingPathComponent("build/luna_pinyin.schema.yaml")
+    let oldLanguage = "qingtype_model_" + String(repeating: "f", count: 64)
+    let oldCache = """
+    schema:
+      schema_id: luna_pinyin
+    translator:
+      dictionary: qingtype_main
+      prism: qingtype_luna_pinyin
+    grammar:
+      language: \(oldLanguage)
+      collocation_prism: qingtype_luna_pinyin.prism
+    """
+    try oldCache.write(to: inactive, atomically: true, encoding: .utf8)
+    let switched = try QingTypeRuntimeModel.prepare(in: root)
+    guard let isolated = switched.stagingDirectory else { throw SettingsError.invalid("stale references must be isolated") }
+    defer { try? fm.removeItem(at: isolated.deletingLastPathComponent()) }
+    try expect(switched.warning == nil && (try Data(contentsOf: isolated.appendingPathComponent(schema.lastPathComponent))) == Data(schemaText.utf8),
+               "a previous managed schema cannot disable the current verified model")
+    let isolatedOld = try String(contentsOf: isolated.appendingPathComponent(inactive.lastPathComponent), encoding: .utf8)
+    try expect(!isolatedOld.contains(oldLanguage) && !isolatedOld.contains("collocation_prism"),
+               "the previous model cannot load from the inactive schema")
+    try expect(try String(contentsOf: inactive, encoding: .utf8) == oldCache, "startup preserves the original inactive cache")
+    let patch = root.appendingPathComponent("luna_pinyin.custom.yaml")
+    let managed = try Data(contentsOf: patch)
+    try "patch: {}\n".write(to: patch, atomically: true, encoding: .utf8)
+    let unmanaged = try QingTypeRuntimeModel.prepare(in: root)
+    try expect(unmanaged.warning != nil, "an unmarked patch cannot authorize the inactive cache exception")
+    if let stage = unmanaged.stagingDirectory { try fm.removeItem(at: stage.deletingLastPathComponent()) }
+    try managed.write(to: patch, options: .atomic)
+    try oldCache.replacingOccurrences(of: "qingtype_luna_pinyin", with: "external")
+      .write(to: inactive, atomically: true, encoding: .utf8)
+    let unrelated = try QingTypeRuntimeModel.prepare(in: root)
+    try expect(unrelated.warning != nil, "an unrelated compiled prism must still trigger full fallback")
+    if let stage = unrelated.stagingDirectory { try fm.removeItem(at: stage.deletingLastPathComponent()) }
+    try oldCache.write(to: inactive, atomically: true, encoding: .utf8)
     try Data("damaged".utf8).write(to: model)
     let fallback = try QingTypeRuntimeModel.prepare(in: root)
     guard let stage = fallback.stagingDirectory else { throw SettingsError.invalid("corrupt model must use fallback") }
@@ -36,6 +71,8 @@ struct RuntimeModelTests {
     let parsed = try Yams.load(yaml: String(contentsOf: stage.appendingPathComponent(schema.lastPathComponent), encoding: .utf8)) as? [String: Any]
     let grammar = parsed?["grammar"] as? [String: Any]
     try expect((grammar?["language"] as? String ?? "").isEmpty, "fallback compiled schema disables language model")
+    try expect(fallback.warning != nil, "an inactive cache never masks corruption of the active model")
+    try fm.removeItem(at: inactive)
     try expect(try Data(contentsOf: schema) == Data(schemaText.utf8), "fallback leaves original compiled schema intact")
     try expect(try Data(contentsOf: root.appendingPathComponent("settings.json")) == savedSettings, "fallback leaves settings intact")
     try expect(try Data(contentsOf: model) == Data("damaged".utf8), "fallback preserves damaged model for recovery")

@@ -8,7 +8,7 @@ enum QingTypeMaintenance {
     try settings.verifyActiveModel(in: directory)
     // Rime's schema freshness check has second-level timestamp granularity.
     // Immediate off/on saves must not reuse the previous compiled switch value.
-    // Invalidate only this generated schema; user databases are never removed.
+    // Invalidate the current generated schema; user databases are never removed.
     let build = directory.appendingPathComponent("build")
     guard (try? build.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true else {
       throw SettingsError.invalid("编译目录包含符号链接，已停止部署。")
@@ -58,6 +58,18 @@ enum QingTypeMaintenance {
     let binaryReady = FileManager.default.fileExists(atPath: directory.appendingPathComponent("build/\(prism).prism.bin").path) &&
       FileManager.default.fileExists(atPath: directory.appendingPathComponent("build/\(expectedDictionary).table.bin").path)
     let success = schemaReady && configReady && selected && hasCandidates && binaryReady && dictionary == expectedDictionary
+    if success {
+      // Rime only rebuilds the selected schema. Drop obsolete derived caches
+      // after a successful deploy so future launches can use normal staging.
+      for id in settings.managedSchemaIDs where id != settings.schema {
+        let file = build.appendingPathComponent(id + ".schema.yaml")
+        guard let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              values.isRegularFile == true, values.isSymbolicLink != true,
+              let cached = try? Yams.load(yaml: String(contentsOf: file, encoding: .utf8)) as? [String: Any],
+              QingTypeRuntimeModel.isStaleManagedCache(cached, file: file, settings: settings, in: directory) else { continue }
+        try FileManager.default.removeItem(at: file)
+      }
+    }
     return QingTypeDeploymentReport(success: success,
       settingsHash: try QingTypeContent.digest(of: directory.appendingPathComponent("settings.json")),
       schema: settings.schema, dictionaryCount: settings.dictionaries.filter(\.enabled).count,

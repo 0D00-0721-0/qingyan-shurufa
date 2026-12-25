@@ -19,28 +19,27 @@ enum QingTypeConfigurationApply {
                     deploy: () async throws -> QingTypeDeploymentReport) async throws -> QingTypeDeploymentReport {
     let attempted = try settings.generatedFiles()
     let manager = FileManager.default
-    var previous: [String: Data] = [:]
-    for name in attempted.keys {
-      let url = directory.appendingPathComponent(name)
-      if manager.fileExists(atPath: url.path) { previous[name] = try Data(contentsOf: url) }
-    }
+    var previous: [String: Data]?
     let backup = directory.appendingPathComponent("backups/apply-\(UUID())", isDirectory: true)
-    try manager.createDirectory(at: backup, withIntermediateDirectories: true)
-    for (name, data) in previous { try data.write(to: backup.appendingPathComponent(name), options: .atomic) }
-    let absent = attempted.keys.filter { previous[$0] == nil }.sorted()
-    try JSONEncoder().encode(absent).write(to: backup.appendingPathComponent("absent-files.json"), options: .atomic)
 
     // save() validates all ownership and required files before mutation. If it
     // fails, it restores partial writes itself and no deployment is attempted.
     var saved = false
     do {
-      try settings.save(to: directory)
+      try settings.save(to: directory) { snapshot in
+        try manager.createDirectory(at: backup, withIntermediateDirectories: true)
+        for (name, data) in snapshot { try data.write(to: backup.appendingPathComponent(name), options: .atomic) }
+        let absent = attempted.keys.filter { snapshot[$0] == nil }.sorted()
+        try JSONEncoder().encode(absent).write(to: backup.appendingPathComponent("absent-files.json"), options: .atomic)
+        previous = snapshot
+      }
       saved = true
       let report = try await deploy()
       guard report.success else { throw SettingsError.invalid(report.message) }
       try? QingTypeBackupRetention.markOwned(backup)
       return report
     } catch {
+      guard let previous else { throw error } // Validation or backup failed before any writes.
       if !saved {
         let unchanged = (try? attempted.keys.allSatisfy { name in
           let url = directory.appendingPathComponent(name)

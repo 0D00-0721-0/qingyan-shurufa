@@ -15,6 +15,25 @@ enum QingTypeRuntimeModel {
     let warning: String?
   }
 
+  // A previous deployment can leave an inactive schema compiled against an
+  // older model. Only recognize QingType-generated caches and managed patches.
+  static func isStaleManagedCache(_ schema: [String: Any], file: URL, settings: QingTypeSettings, in directory: URL) -> Bool {
+    guard let id = (schema["schema"] as? [String: Any])?["schema_id"] as? String,
+          id != settings.schema, settings.managedSchemaIDs.contains(id),
+          file.lastPathComponent == id + ".schema.yaml",
+          let translator = schema["translator"] as? [String: Any],
+          translator["prism"] as? String == "qingtype_" + id,
+          translator["dictionary"] as? String == (id == "rime_ice" ? QingTypeRimeIce.dictionaryName : "qingtype_main"),
+          let language = (schema["grammar"] as? [String: Any])?["language"] as? String,
+          language != settings.activeModel?.language,
+          language.range(of: "^qingtype_model_[a-f0-9]{64}$", options: .regularExpression) != nil else { return false }
+    let patch = directory.appendingPathComponent(id + ".custom.yaml")
+    guard let values = try? patch.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+          values.isRegularFile == true, values.isSymbolicLink != true,
+          let data = try? Data(contentsOf: patch) else { return false }
+    return data.starts(with: Data(QingTypeSettings.managedHeader.utf8))
+  }
+
   static func prepare(in directory: URL) throws -> Preparation {
     try QingTypePaths.checkDirectory(directory)
     let fm = FileManager.default
@@ -30,12 +49,15 @@ enum QingTypeRuntimeModel {
     var expected = ""
     var needsFallback = false
     var selectedSchema: String?
+    var verifiedSettings: QingTypeSettings?
+    var staleCaches = Set<String>()
     do {
       let settings = try QingTypeSettings.load(from: directory)
       selectedSchema = settings.schema
       try settings.validate()
       expected = settings.activeModel?.language ?? ""
       try settings.verifyActiveModel(in: directory)
+      verifiedSettings = settings
     } catch { needsFallback = true }
 
     let compiled = hasBuild ? try fm.contentsOfDirectory(at: build, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey])
@@ -53,7 +75,13 @@ enum QingTypeRuntimeModel {
           guard let grammar = raw as? [String: Any] else { needsFallback = true; continue }
           if let language = grammar["language"] {
             guard let name = language as? String else { needsFallback = true; continue }
-            if !name.isEmpty && name != expected { needsFallback = true }
+            if !name.isEmpty && name != expected {
+              if let verifiedSettings, isStaleManagedCache(schema, file: file, settings: verifiedSettings, in: directory) {
+                staleCaches.insert(file.lastPathComponent)
+              } else {
+                needsFallback = true
+              }
+            }
           }
         }
       } catch { needsFallback = true }
@@ -96,7 +124,7 @@ enum QingTypeRuntimeModel {
         }
       } catch { needsFallback = true }
     }
-    guard needsFallback else { return Preparation(stagingDirectory: nil, warning: nil) }
+    guard needsFallback || !staleCaches.isEmpty else { return Preparation(stagingDirectory: nil, warning: nil) }
     guard hasBuild, let selectedSchema,
           ["luna_pinyin_simp", "luna_pinyin", "qingtype_double_pinyin", "rime_ice"].contains(selectedSchema),
           compiled.contains(where: { $0.lastPathComponent == selectedSchema + ".schema.yaml" }) else {
@@ -108,7 +136,9 @@ enum QingTypeRuntimeModel {
     try fm.createDirectory(at: workspace, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     do {
       try fm.copyItem(at: build, to: staging)
-      for file in compiled {
+      // Before the first redeploy, isolate stale references in a private copy.
+      // Any other verification failure still disables every model.
+      for file in compiled where needsFallback || staleCaches.contains(file.lastPathComponent) {
         let target = staging.appendingPathComponent(file.lastPathComponent)
         guard var schema = try Yams.load(yaml: String(contentsOf: target, encoding: .utf8)) as? [String: Any] else {
           throw SettingsError.invalid("无法安全读取已编译输入方案。")
@@ -119,7 +149,8 @@ enum QingTypeRuntimeModel {
         schema["grammar"] = grammar
         try Data((try Yams.dump(object: schema)).utf8).write(to: target, options: .atomic)
       }
-      return Preparation(stagingDirectory: staging, warning: "语言模型或输入方案配置未通过启动校验，暂以不使用模型的方式输入；请在清言设置中检查模型并重新应用。")
+      let warning = needsFallback ? "语言模型或输入方案配置未通过启动校验，暂以不使用模型的方式输入；请在清言设置中检查模型并重新应用。" : nil
+      return Preparation(stagingDirectory: staging, warning: warning)
     } catch {
       try? fm.removeItem(at: workspace)
       throw error

@@ -16,6 +16,8 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
   var enableNotifications = false
   private var modelFallbackWorkspace: URL?
   private var rimeInitialized = false
+  private var launchMarker: (url: URL, record: Data)?
+
   func applicationWillFinishLaunching(_ notification: Notification) {
     panel = SquirrelPanel(position: .zero)
     addObservers()
@@ -26,6 +28,7 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
     NotificationCenter.default.removeObserver(self)
     DistributedNotificationCenter.default().removeObserver(self)
     panel?.hide()
+    markCleanExit()
   }
 
   func cleanupModelFallback() {
@@ -62,11 +65,11 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
   func openSettings() {
     let fallback = Bundle.main.bundleURL.appendingPathComponent("Contents/Applications/QingType Settings.app")
     let candidates = [FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/清言.app"), URL(fileURLWithPath: "/Applications/清言.app")]
-    let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
     let settings = candidates.first {
       guard let bundle = Bundle(url: $0), bundle.bundleIdentifier == "org.qingtype.app",
-            let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else { return false }
-      return version.compare(current, options: .numeric) != .orderedAscending
+            let current = QingTypeAppVersion.current, let info = bundle.infoDictionary,
+            let version = QingTypeAppVersion(info: info) else { return false }
+      return version.compare(current) != .orderedAscending
     } ?? fallback
     NSWorkspace.shared.openApplication(at: settings, configuration: .init()) { _, error in
       if let error { NSLog("Cannot open settings: \(error)") }
@@ -167,34 +170,31 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
     schema.close()
   }
 
-  // prevent freezing the system
-  func problematicLaunchDetected() -> Bool {
-    var detected = false
-    let logFile = FileManager.default.temporaryDirectory.appendingPathComponent("qingtype_launch.json", conformingTo: .json)
-    // print("[DEBUG] archive: \(logFile)")
-    do {
-      let archive = try Data(contentsOf: logFile, options: [.uncached])
-      let decoder = JSONDecoder()
-      decoder.dateDecodingStrategy = .millisecondsSince1970
-      let previousLaunch = try decoder.decode(Date.self, from: archive)
-      if previousLaunch.timeIntervalSinceNow >= -2 {
-        detected = true
-      }
-    } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+  // AppKit can terminate without returning from run(). In-process Rime
+  // reloads leave the marker intact so a crash there is still detected.
+  func markCleanExit() {
+    guard let marker = launchMarker else { return }
+    launchMarker = nil
+    guard (try? Data(contentsOf: marker.url)) == marker.record else { return }
+    do { try FileManager.default.removeItem(at: marker.url) }
+    catch { NSLog("Cannot clear QingType launch marker: %@", error.localizedDescription) }
+  }
 
-    } catch {
-      print("Error occurred during processing launch time archive: \(error.localizedDescription)")
-      return detected
-    }
+  func problematicLaunchDetected(in directory: URL = FileManager.default.temporaryDirectory, now: Date = Date()) -> Bool {
+    let logFile = directory.appendingPathComponent("qingtype_launch.json", conformingTo: .json)
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .millisecondsSince1970
+    let previous = try? decoder.decode(Date.self, from: Data(contentsOf: logFile))
     do {
       let encoder = JSONEncoder()
       encoder.dateEncodingStrategy = .millisecondsSince1970
-      let record = try encoder.encode(Date.now)
-      try record.write(to: logFile)
+      let record = try encoder.encode(now)
+      try record.write(to: logFile, options: .atomic)
+      launchMarker = (logFile, record)
     } catch {
-      print("Error occurred during saving launch time to archive: \(error.localizedDescription)")
+      NSLog("Cannot record QingType launch: %@", error.localizedDescription)
     }
-    return detected
+    return previous.map { (0...2).contains(now.timeIntervalSince($0)) } ?? false
   }
 
   // add an awakeFromNib item so that we can set the action method.  Note that

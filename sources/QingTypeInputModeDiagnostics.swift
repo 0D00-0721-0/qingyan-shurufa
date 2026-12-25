@@ -188,6 +188,20 @@ enum QingTypeInputModeDiagnostics {
     presenter.hide()
     try expect(presenter.prepareForEngineKey(modifiers: 0, highlight: { _ in false }),
                "a hidden or empty presenter has no selection to synchronize")
+
+    _ = try reset()
+    presenter.window.highlight(3)
+    _ = api.process_key(session, Int32(XK_Escape), 0)
+    presenter.hide()
+    for key in "hao".utf8 { _ = api.process_key(session, Int32(key), 0) }
+    let next = QingTypeCandidateSource.read(api: api, session: session, startingAt: 0)
+    guard next.count >= 4, next[0].text != next[3].text else { throw SettingsError.invalid("Missing new composition candidates") }
+    presenter.onSelect = { _ = api.select_candidate(session, $0) }
+    presenter.update(candidates: next, highlighted: 0, settings: settings, caretRect: .zero, composition: "hao")
+    if !presenter.handleKey(code: 49, text: " ") {
+      _ = api.process_key(session, Int32(XK_space), 0)
+    }
+    try expect(consume() == next[0].text, "Space without a caret commits the new engine selection after cancelling a hovered composition")
     return checks
   }
 

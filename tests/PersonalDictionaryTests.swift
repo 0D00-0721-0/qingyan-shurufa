@@ -92,6 +92,37 @@ struct PersonalDictionaryTests {
     func deployment(_ success: Bool) -> QingTypeDeploymentReport {
       .init(success: success, settingsHash: "test", schema: "luna_pinyin_simp", dictionaryCount: 0, message: success ? "ok" : "simulated compile failure", logDirectory: root.path)
     }
+    let repeated = root.appendingPathComponent("repeated")
+    let backups = repeated.appendingPathComponent("backups")
+    var edits = settings
+    try edits.save(to: repeated)
+    let historical = backups.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: historical, withIntermediateDirectories: true)
+    for size in 17...26 {
+      edits.fontSize = size
+      _ = try await QingTypeConfigurationApply.apply(edits, to: repeated) { deployment(true) }
+      _ = try QingTypeBackupRetention.prune(in: backups, prefixes: ["install-", "apply-"], keeping: 3)
+    }
+    let retained = try FileManager.default.contentsOfDirectory(at: backups, includingPropertiesForKeys: nil)
+    let transactions = retained.filter { $0.lastPathComponent.hasPrefix("apply-") }
+    try expect(retained.count == 4 && transactions.count == 3 && FileManager.default.fileExists(atPath: historical.path),
+               "ten edits leave only three managed backups and preserve the unmarked historical directory")
+    try expect(try transactions.contains { try QingTypeSettings.load(from: $0).fontSize == 25 },
+               "the retained transaction includes the configuration before the last edit")
+    let blocked = root.appendingPathComponent("blocked")
+    try settings.save(to: blocked)
+    try Data("existing file".utf8).write(to: blocked.appendingPathComponent("backups"))
+    var deployedWithoutBackup = false
+    do {
+      _ = try await QingTypeConfigurationApply.apply(draft, to: blocked) {
+        deployedWithoutBackup = true
+        return deployment(true)
+      }
+      throw SettingsError.invalid("FAIL: accepted a transaction without a writable backup directory")
+    } catch is CocoaError {
+      try expect(!deployedWithoutBackup && (try QingTypeSettings.load(from: blocked)) == settings,
+                 "a failed transaction backup blocks all settings writes and deployment")
+    }
     do {
       _ = try await QingTypeConfigurationApply.apply(draft, to: directory) {
         deployCalls += 1
@@ -100,6 +131,9 @@ struct PersonalDictionaryTests {
       throw SettingsError.invalid("failed deploy was reported as successful")
     } catch let error as QingTypeApplyError {
       try expect(error.configurationRestored && error.recoveryVerified && deployCalls == 2, "failed deployment restores and verifies the previous configuration")
+      let backup = URL(fileURLWithPath: error.backupDirectory)
+      try expect(try before.allSatisfy { try Data(contentsOf: backup.appendingPathComponent($0.key)) == $0.value },
+                 "failed deployment keeps the original transaction backup intact")
     }
     try expect(try before.allSatisfy { try Data(contentsOf: directory.appendingPathComponent($0.key)) == $0.value }, "rollback restores all generated files byte-for-byte")
     try expect(try Data(contentsOf: learning) == sentinel, "save and rollback never mutate learning data")

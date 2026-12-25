@@ -204,6 +204,24 @@ enum QingTypeDiagnostics {
     let nextClient = QingTypeCandidatePresenter(showsWindow: false)
     var nextClientPick: Int?
     nextClient.onSelect = { nextClientPick = $0 }
+    nextClient.update(candidates: firstSnapshot, highlighted: 1000, settings: settings, caretRect: .zero)
+    expect(!nextClient.handleKey(code: 49, text: " ") && nextClient.handleKey(code: 18, text: "1") && nextClientPick == nil,
+           "without an initial caret Space reaches Rime and invisible numbers cannot select")
+    nextClient.update(candidates: firstSnapshot, highlighted: 1000, settings: settings, caretRect: caret)
+    let oldFirst = buttons(in: nextClient.window.contentView).first { $0.title == "前词0" }!
+    nextClient.expand()
+    nextClient.window.highlight(1003)
+    nextClient.update(candidates: firstSnapshot, highlighted: 1000, settings: settings, caretRect: .zero)
+    expect(!nextClient.isExpanded && !nextClient.handleKey(code: 49, text: " ") &&
+           nextClient.handleKey(code: 19, text: "2") && nextClientPick == nil &&
+           nextClient.prepareForEngineKey(modifiers: 0, highlight: { _ in false }),
+           "losing caret geometry cancels local hover and numbering without changing engine selection")
+    nextClient.update(candidates: firstSnapshot, highlighted: 1001, settings: settings, caretRect: caret)
+    oldFirst.performClick(nil)
+    expect(nextClientPick == nil && nextClient.handleKey(code: 49, text: " ") && nextClientPick == 1001,
+           "recovering the caret rebuilds selection from the engine and rejects old buttons")
+    nextClient.hide()
+    nextClientPick = nil
     nextClient.update(candidates: [.init(index: 0, text: "新应用"), .init(index: 1, text: "另一词")],
                       highlighted: 0, settings: settings, caretRect: caret, composition: "xin")
     expect(!nextClient.isExpanded && nextClient.handleKey(code: 19, text: "2") && nextClientPick == 1 && transitionPick == nil,
