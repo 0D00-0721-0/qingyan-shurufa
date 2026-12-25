@@ -21,7 +21,7 @@
 
 **QingType（清言）** 是一款基于 [Rime](https://rime.im/) 与 [鼠须管 Squirrel](https://github.com/rime/squirrel) 的开源 macOS 中文输入法。它通过原生 macOS 界面，把输入方案、词库、学习数据和本地语言模型的常用管理流程整合起来。
 
-> **当前源码版本为 0.6.6。** 预览版支持 Apple Silicon（M 系列）Mac，要求 macOS 14 或更高版本。下载前请阅读预览版说明和已知限制。
+> **当前源码版本为 0.6.7。** 预览版支持 Apple Silicon（M 系列）Mac，要求 macOS 14 或更高版本。下载前请阅读预览版说明和已知限制。
 
 ## 下载与安装
 
