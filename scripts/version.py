@@ -1,5 +1,6 @@
 """The QingType product version and checks used by builds and releases."""
 import argparse
+import os
 import plistlib
 import re
 import sys
@@ -16,7 +17,15 @@ def product_version():
     return value
 
 
-def check_bundles(version, bundles):
+def validate_release_tag(version, tag, *, preview_only=False):
+    if not preview_only and tag == 'v' + version:
+        return
+    if not isinstance(tag, str) or not re.fullmatch(r'v' + re.escape(version) + r'-preview\.[0-9]+', tag):
+        raise ValueError(f'release tag {tag!r} does not match VERSION {version}')
+
+
+def check_bundles(version, bundles, *, expected_tag=None):
+    tags = set()
     for bundle in bundles:
         path = Path(bundle) / 'Contents/Info.plist'
         with path.open('rb') as source:
@@ -24,6 +33,12 @@ def check_bundles(version, bundles):
         for key in ('CFBundleShortVersionString', 'CFBundleVersion'):
             if info.get(key) != version:
                 raise ValueError(f'{path}: {key} is {info.get(key)!r}, expected {version!r}')
+        tag = info.get('QingTypeReleaseTag')
+        if tag is not None:
+            validate_release_tag(version, tag)
+        tags.add(tag)
+    if len(tags) > 1 or (expected_tag is not None and tags != {expected_tag}):
+        raise ValueError('Bundle release tags do not match')
 
 
 def main():
@@ -41,10 +56,9 @@ def main():
     if args.command == 'read':
         print(version)
     elif args.command == 'check-tag':
-        if not re.fullmatch(r'v' + re.escape(version) + r'-preview\.[0-9]+', args.tag):
-            raise ValueError(f'preview tag {args.tag!r} does not match VERSION {version}')
+        validate_release_tag(version, args.tag, preview_only=True)
     elif args.command == 'check-bundles':
-        check_bundles(version, args.bundles)
+        check_bundles(version, args.bundles, expected_tag=os.environ.get('QINGTYPE_RELEASE_TAG'))
     elif args.command == 'package-name':
         print(f'QingType-{version}-{args.architecture}.dmg')
 

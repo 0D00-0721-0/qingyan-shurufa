@@ -10,7 +10,7 @@ import subprocess
 import time
 import uuid
 
-from bundle_identity import check_bundle_identity
+from bundle_identity import SOURCE_REPOSITORY, check_bundle_identity
 from version import check_bundles, VERSION_PATTERN
 
 
@@ -147,7 +147,7 @@ def verify_installation(package, app, input_service, *, expected_commit, expecte
     record = check_bundle_identity(bundles, require_clean=True, expected_commit=expected_commit)
     if (record.get('format') != 1 or record.get('architecture') != 'arm64' or record.get('minimumMacOS') != '14.0'
             or record.get('explicitRuntimeOverride') is not False
-            or record.get('sourceRepository') != 'https://github.com/0D00-0721-0/qingtype'):
+            or record.get('sourceRepository') != SOURCE_REPOSITORY):
         raise ValueError('Unknown or unsupported acceptance build provenance')
     check_bundles(expected_version, bundles)
     for path, identifier, executable in roles:

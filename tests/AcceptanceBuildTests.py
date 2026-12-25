@@ -23,7 +23,7 @@ class AcceptanceBuildTests(unittest.TestCase):
         self.input = self.root / 'Input Methods/QingType.app'
         self.record = dict(format=1, sourceCommit='a' * 40, workingTreeClean=True,
                            architecture='arm64', minimumMacOS='14.0', explicitRuntimeOverride=False,
-                           sourceRepository='https://github.com/0D00-0721-0/qingtype')
+                           sourceRepository='https://github.com/0D00-0721-0/qingyan-shurufa')
         payload = self.package / 'Contents/Resources/InputMethod/QingType.app'
         self.make_bundle(self.package, 'org.qingtype.app', 'QingTypeSettings')
         self.make_bundle(payload, 'org.qingtype.inputmethod.QingType', 'QingType')
@@ -93,6 +93,11 @@ class AcceptanceBuildTests(unittest.TestCase):
         with self.assertRaises(ValueError): tree_digest(b)
         (b / 'alias').unlink(); (b / 'alias').symlink_to('absent')
         with self.assertRaises(ValueError): tree_digest(b)
+
+    def test_wrong_repository_is_rejected_even_if_every_bundle_agrees(self):
+        self.record['sourceRepository'] = 'https://github.com/other/qingyan-shurufa'
+        for path in self.root.rglob('BuildInfo.json'): path.write_text(json.dumps(self.record))
+        with self.assertRaisesRegex(ValueError, 'provenance'): self.verify()
 
     def test_mixed_nested_builds_and_dirty_sources_are_rejected(self):
         path = self.app / 'Contents/Resources/InputMethod/QingType.app/Contents/Applications/QingType Settings.app/Contents/Resources/BuildInfo.json'

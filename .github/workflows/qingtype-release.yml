@@ -38,13 +38,15 @@ jobs:
           path: build/rime-ice-fixture
       - run: git submodule update --init --depth 1 librime
       - run: ./scripts/build-dev.sh
+        env:
+          QINGTYPE_RELEASE_TAG: ${{ inputs.tag }}
       - run: ./scripts/test.sh
         env:
           QINGTYPE_REQUIRE_RIME_ICE_TEST: "1"
           QINGTYPE_RIME_ICE_TEST_PACKAGE: ${{ github.workspace }}/build/rime-ice-fixture
       - name: Package and verify
         env:
-          RELEASE_TAG: ${{ inputs.tag }}
+          QINGTYPE_RELEASE_TAG: ${{ inputs.tag }}
           QINGTYPE_REQUIRE_CLEAN_BUILD: "1"
         run: |
           ./scripts/package-app.sh

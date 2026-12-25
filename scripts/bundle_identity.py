@@ -3,6 +3,8 @@ import json
 import re
 from pathlib import Path
 
+SOURCE_REPOSITORY = 'https://github.com/0D00-0721-0/qingyan-shurufa'
+
 
 def check_bundle_identity(bundles, *, require_clean=False, expected_commit=None):
     records = [json.loads((Path(bundle) / 'Contents/Resources/BuildInfo.json').read_text())

@@ -16,7 +16,7 @@ distribution = Path(os.environ.get('QINGTYPE_DISTRIBUTION_DIR', 'build/distribut
 app = distribution / '清言.app'
 payload = app / 'Contents/Resources/InputMethod/QingType.app'
 settings = payload / 'Contents/Applications/QingType Settings.app'
-check_bundles(version, [app, payload, settings])
+check_bundles(version, [app, payload, settings], expected_tag=os.environ.get('QINGTYPE_RELEASE_TAG'))
 
 def info(path):
     return plistlib.loads((path / 'Contents/Info.plist').read_bytes())
@@ -34,6 +34,7 @@ for bundle in [app, payload]:
         notice = resources / 'Licenses' / Path(record['licenseFile']).name
         assert hashlib.sha256(notice.read_bytes()).hexdigest() == record['sha256']
     provenance = json.loads((resources / 'BuildInfo.json').read_text())
+    assert provenance['sourceRepository'] == 'https://github.com/0D00-0721-0/qingyan-shurufa'
     assert len(provenance['sourceCommit']) == 40 and provenance['noticeCount'] == len(records)
     assert not provenance['explicitRuntimeOverride'], 'Public artifacts must use the pinned runtime'
     assert '/Users/' not in json.dumps(provenance), 'Build records must not expose developer paths'

@@ -1,4 +1,5 @@
 """Version source, bundle generation, validation, and release tag regressions."""
+import os
 import plistlib
 import shutil
 import subprocess
@@ -26,9 +27,13 @@ class VersionTests(unittest.TestCase):
         for bundle in (self.app, self.settings):
             (bundle / 'Contents').mkdir(parents=True, exist_ok=True)
 
-    def run_script(self, name, *args, ok=True):
+    def run_script(self, name, *args, ok=True, tag=None):
+        env = os.environ.copy()
+        env.pop('QINGTYPE_RELEASE_TAG', None)
+        if tag is not None:
+            env['QINGTYPE_RELEASE_TAG'] = tag
         result = subprocess.run([sys.executable, str(self.root / 'scripts' / name), *map(str, args)],
-                                cwd=self.root, capture_output=True, text=True)
+                                cwd=self.root, env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
         return result.stdout.strip()
 
@@ -41,8 +46,30 @@ class VersionTests(unittest.TestCase):
             info = plistlib.loads((bundle / 'Contents/Info.plist').read_bytes())
             self.assertEqual(info['CFBundleShortVersionString'], '7.8.9')
             self.assertEqual(info['CFBundleVersion'], '7.8.9')
+            self.assertNotIn('QingTypeReleaseTag', info)
         self.run_script('version.py', 'check-bundles', self.app, self.settings)
         self.assertEqual(self.run_script('version.py', 'package-name', 'arm64'), 'QingType-7.8.9-arm64.dmg')
+
+    def test_tagged_bundles_keep_numeric_versions_and_cannot_mix_previews(self):
+        for tag in ['v7.8.9', 'v7.8.9-preview.10']:
+            self.run_script('make-bundles.py', self.app, self.settings, tag=tag)
+            for bundle in [self.app, self.settings]:
+                info = plistlib.loads((bundle / 'Contents/Info.plist').read_bytes())
+                self.assertEqual(info['QingTypeReleaseTag'], tag)
+                self.assertEqual(info['CFBundleVersion'], '7.8.9')
+                self.assertEqual(info['CFBundleShortVersionString'], '7.8.9')
+            self.run_script('version.py', 'check-bundles', self.app, self.settings, tag=tag)
+            self.run_script('version.py', 'check-bundles', self.app, self.settings, tag='v7.8.9-preview.3', ok=False)
+        path = self.settings / 'Contents/Info.plist'
+        info = plistlib.loads(path.read_bytes())
+        info['QingTypeReleaseTag'] = 'v7.8.9-preview.2'
+        path.write_bytes(plistlib.dumps(info))
+        self.run_script('version.py', 'check-bundles', self.app, self.settings, ok=False)
+        del info['QingTypeReleaseTag']
+        path.write_bytes(plistlib.dumps(info))
+        self.run_script('version.py', 'check-bundles', self.app, self.settings, ok=False)
+        for tag in ['v7.8.8-preview.1', 'v7.8.9-preview.x', 'v7.8.9-preview.1\n']:
+            self.run_script('make-bundles.py', self.app, self.settings, tag=tag, ok=False)
 
     def test_mismatched_or_missing_bundle_versions_are_rejected(self):
         self.generate()

@@ -7,6 +7,7 @@ import platform
 import shutil
 import subprocess
 import sys
+from bundle_identity import SOURCE_REPOSITORY
 
 project = Path(__file__).resolve().parent.parent
 app, settings, runtime = map(Path, sys.argv[1:])
@@ -21,7 +22,7 @@ def output(*args):
 
 provenance = {
     'format': 1,
-    'sourceRepository': 'https://github.com/0D00-0721-0/qingtype',
+    'sourceRepository': SOURCE_REPOSITORY,
     'sourceCommit': output('git', 'rev-parse', 'HEAD'),
     'workingTreeClean': not output('git', 'status', '--porcelain'),
     'architecture': platform.machine(),
