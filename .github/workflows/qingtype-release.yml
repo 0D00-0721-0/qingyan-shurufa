@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-26]
+        os: [macos-26]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     steps:
@@ -58,7 +58,7 @@ jobs:
           assert json.loads((root / 'Resources/BuildInfo.json').read_text())['workingTreeClean']
           PY
       - uses: actions/upload-artifact@v4
-        if: matrix.os == 'macos-15'
+        if: matrix.os == 'macos-26'
         with:
           name: preview-${{ matrix.os }}
           path: |
