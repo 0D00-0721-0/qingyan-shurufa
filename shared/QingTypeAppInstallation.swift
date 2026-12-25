@@ -21,11 +21,15 @@ final class QingTypeInstallLock {
 enum QingTypeAppInstallation {
   static let bundleID = "org.qingtype.inputmethod.QingType"
   static func version(at app: URL) throws -> String {
+    try build(at: app).display
+  }
+
+  static func build(at app: URL) throws -> QingTypeAppVersion {
     let data = try Data(contentsOf: app.appendingPathComponent("Contents/Info.plist"))
     guard let info = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
           info["CFBundleIdentifier"] as? String == bundleID,
           info["CFBundleExecutable"] as? String == "QingType",
-          let version = info["CFBundleShortVersionString"] as? String,
+          let version = QingTypeAppVersion(info: info),
           FileManager.default.isExecutableFile(atPath: app.appendingPathComponent("Contents/MacOS/QingType").path) else {
       throw SettingsError.invalid("输入法程序不完整，请重新下载清言安装包。")
     }
@@ -41,7 +45,7 @@ enum QingTypeAppInstallation {
                       rollback: (Bool) async throws -> Void = { _ in },
                       activate: () async throws -> Void) async throws {
     let manager = FileManager.default
-    let sourceVersion = try version(at: source)
+    let sourceVersion = try build(at: source)
     guard source.resolvingSymlinksInPath() != destination.resolvingSymlinksInPath(),
           (try? destination.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true,
           (try? destination.deletingLastPathComponent().resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true else {
@@ -51,9 +55,9 @@ enum QingTypeAppInstallation {
     defer { withExtendedLifetime(heldLock) {} }
     guard heldLock.destination == destination.standardizedFileURL else { throw SettingsError.invalid("安装锁与目标不匹配。") }
     let existed = manager.fileExists(atPath: destination.path)
-    if existed, let currentVersion = try? version(at: destination) {
+    if existed, let currentVersion = try? build(at: destination) {
       // A readable older install is upgraded; a readable newer one is protected.
-      guard sourceVersion.compare(currentVersion, options: .numeric) != .orderedAscending else {
+      guard sourceVersion.compare(currentVersion) != .orderedAscending else {
         throw SettingsError.invalid("已安装的输入法比此安装包更新，请使用新版清言应用。")
       }
     }
@@ -63,7 +67,7 @@ enum QingTypeAppInstallation {
     var stageContainsOld = false
     defer { if !stageContainsOld { try? manager.removeItem(at: stage) } }
     try copy(source, stage)
-    _ = try version(at: stage)
+    guard try build(at: stage) == sourceVersion else { throw SettingsError.invalid("暂存的输入法版本与来源不一致。") }
     try validate(stage)
     if existed {
       try manager.createDirectory(at: backups, withIntermediateDirectories: true)

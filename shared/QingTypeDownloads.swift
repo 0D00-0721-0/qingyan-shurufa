@@ -1,9 +1,69 @@
 import Foundation
 
-struct QingTypeTransferProgress {
+struct QingTypeTransferProgress: Equatable, Sendable {
   var received: Int64
   var total: Int64
-  var fraction: Double { total > 0 ? min(1, Double(received) / Double(total)) : 0 }
+  var bytesPerSecond: Double? = nil
+  var estimatedRemainingSeconds: TimeInterval? = nil
+  var resumedBytes: Int64 = 0
+  var activeConnections: Int = 0
+
+  var fraction: Double {
+    guard total > 0 else { return 0 }
+    return min(1, max(0, Double(received) / Double(total)))
+  }
+
+  var sizeSummary: String {
+    let receivedText = Self.formatBytes(received)
+    let totalText = Self.formatBytes(total)
+    if resumedBytes > 0 && received < total {
+      return "\(receivedText) / \(totalText)（已续传）"
+    }
+    return "\(receivedText) / \(totalText)"
+  }
+
+  var transferSummary: String {
+    var parts: [String] = []
+    if let speed = Self.formattedSpeed(bytesPerSecond) {
+      parts.append(speed)
+    }
+    if let remaining = Self.formattedRemaining(estimatedRemainingSeconds) {
+      parts.append(remaining)
+    }
+    if parts.isEmpty {
+      return received >= total && total > 0 ? "正在校验文件…" : "正在连接…"
+    }
+    return parts.joined(separator: " · ")
+  }
+
+  static func formatBytes(_ count: Int64) -> String {
+    let clamped = max(0, count)
+    if clamped == 0 { return "0 B" }
+    return ByteCountFormatter.string(fromByteCount: clamped, countStyle: .file)
+  }
+
+  static func formattedSpeed(_ bytesPerSecond: Double?) -> String? {
+    guard let bytesPerSecond, bytesPerSecond.isFinite, bytesPerSecond >= 0 else { return nil }
+    let rounded = Int64(bytesPerSecond.rounded())
+    return formatBytes(rounded) + "/s"
+  }
+
+  static func formattedRemaining(_ seconds: TimeInterval?) -> String? {
+    guard let seconds, seconds.isFinite, seconds >= 0 else { return nil }
+    let rounded = Int(ceil(seconds))
+    if rounded <= 1 { return "即将完成" }
+    if rounded < 60 { return "剩余约 \(rounded) 秒" }
+    if rounded < 3600 {
+      let mins = rounded / 60
+      let secs = rounded % 60
+      return secs == 0 ? "剩余约 \(mins) 分钟" : "剩余约 \(mins) 分 \(secs) 秒"
+    }
+    let totalMinutes = (rounded + 59) / 60
+    let hours = totalMinutes / 60
+    let mins = totalMinutes % 60
+    if hours >= 48 { return "剩余时间较长" }
+    return mins == 0 ? "剩余约 \(hours) 小时" : "剩余约 \(hours) 小时 \(mins) 分"
+  }
 }
 
 struct QingTypeRelease: Decodable {
@@ -36,18 +96,6 @@ struct QingTypeDownloadedAsset {
 }
 
 enum QingTypeDownloads {
-  private final class ProgressDelegate: NSObject, URLSessionDownloadDelegate {
-    let limit: Int64
-    let progress: @Sendable (QingTypeTransferProgress) -> Void
-    init(limit: Int64, progress: @escaping @Sendable (QingTypeTransferProgress) -> Void) { self.limit = limit; self.progress = progress }
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
-                    totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
-      if totalBytesWritten > limit || totalBytesExpectedToWrite > limit { downloadTask.cancel(); return }
-      progress(.init(received: totalBytesWritten, total: totalBytesExpectedToWrite))
-    }
-  }
-
   static func metadataConfiguration() -> URLSessionConfiguration {
     let configuration = URLSessionConfiguration.ephemeral
     configuration.timeoutIntervalForRequest = 10
@@ -56,36 +104,37 @@ enum QingTypeDownloads {
     return configuration
   }
 
-  static func release(repository: String, tag: String, session providedSession: URLSession? = nil) async throws -> QingTypeRelease {
-    // Callers use an internal catalog; no user-controlled URLs or credentials.
-    guard ["iDvel/rime-ice", "amzxyz/rime-wanxiang-data"].contains(repository),
-          ["latest", "LTS"].contains(tag) else { throw SettingsError.invalid("未知的组件来源。") }
-    let suffix = tag == "latest" ? "latest" : "tags/" + tag
-    var request = URLRequest(url: URL(string: "https://api.github.com/repos/\(repository)/releases/\(suffix)")!)
-    request.timeoutInterval = 10
-    request.setValue("QingType", forHTTPHeaderField: "User-Agent")
-    request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-    let session = providedSession ?? URLSession(configuration: metadataConfiguration())
-    defer { if providedSession == nil { session.invalidateAndCancel() } }
-    let data: Data
-    let response: URLResponse
-    do { (data, response) = try await session.data(for: request) }
-    catch let error as URLError where error.code == .timedOut {
-      throw SettingsError.invalid("检查官方更新超时，请稍后重试（最长等待 15 秒）。")
+  static func downloadConfiguration(options: QingTypeDownloadOptions = .default) -> URLSessionConfiguration {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.timeoutIntervalForRequest = options.requestTimeout
+    // Slow connections downloading large assets (such as the ~400 MB Wanxiang
+    // model) must not be aborted at 30 minutes while bytes are still arriving.
+    configuration.timeoutIntervalForResource = 7 * 24 * 3600
+    configuration.waitsForConnectivity = false
+    configuration.httpMaximumConnectionsPerHost = max(6, options.maxConcurrency ?? 6)
+    configuration.httpShouldSetCookies = false
+    configuration.httpCookieAcceptPolicy = .never
+    configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+    configuration.urlCache = nil
+    return configuration
+  }
+
+  static func release(repository: String, tag: String, filename: String, session: URLSession? = nil) async throws -> QingTypeRelease {
+    let ice = repository == QingTypeRimeIceUpdates.repository && tag == "latest" && filename == QingTypeRimeIceUpdates.filename
+    let model = repository == QingTypeWanxiang.repository && tag == "LTS" &&
+      ["wanxiang-lts-zh-hans.gram", "wanxiang-lts-zh-hant.gram"].contains(filename)
+    guard ice || model else { throw SettingsError.invalid("未知的组件来源。") }
+    let suffix = ice ? "latest" : "tags/LTS"
+    return try await QingTypeGitHubReleases.fetch(path: "\(repository)/releases/\(suffix)", session: session) { source in
+      let version = ice ? try await source.latestIceTag() : tag
+      return try await source.asset(repository: repository, tag: version, name: filename,
+                                    limit: ice ? QingTypeRimeIceUpdates.downloadLimit : QingTypeWanxiang.downloadLimit)
     }
-    let http = response as? HTTPURLResponse
-    if http?.statusCode == 429 || (http?.statusCode == 403 && http?.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0") {
-      throw SettingsError.invalid("GitHub 暂时限制检查请求，请稍后再试。现有设置保持不变。")
-    }
-    guard http?.statusCode == 200, data.count < 2 * 1024 * 1024 else {
-      throw SettingsError.invalid("无法读取官方组件信息，请检查网络后重试，也可以从本地文件导入。")
-    }
-    return try JSONDecoder().decode(QingTypeRelease.self, from: data)
   }
 
   static func download(repository: String, tag: String, filename: String, limit: Int64,
                        progress: @escaping @Sendable (QingTypeTransferProgress) -> Void = { _ in }) async throws -> QingTypeDownloadedAsset {
-    let release = try await release(repository: repository, tag: tag)
+    let release = try await release(repository: repository, tag: tag, filename: filename)
     guard let asset = release.assets.first(where: { $0.name == filename }),
           filename == URL(fileURLWithPath: filename).lastPathComponent else { throw SettingsError.invalid("官方发行中没有找到所需组件。") }
     return try await download(asset: asset, repository: repository, release: release.tag_name, limit: limit, progress: progress)
@@ -98,30 +147,17 @@ enum QingTypeDownloads {
   }
 
   static func download(asset: QingTypeRelease.Asset, repository: String, release: String, limit: Int64,
+                       cacheDirectory: URL? = nil,
+                       configuration: URLSessionConfiguration? = nil,
+                       options: QingTypeDownloadOptions = .default,
                        progress: @escaping @Sendable (QingTypeTransferProgress) -> Void = { _ in }) async throws -> QingTypeDownloadedAsset {
-    let hash = try validateDownload(asset, repository: repository, limit: limit)
-    let configuration = URLSessionConfiguration.ephemeral
-    configuration.timeoutIntervalForRequest = 60
-    configuration.timeoutIntervalForResource = 1800
-    let session = URLSession(configuration: configuration)
-    defer { session.invalidateAndCancel() }
-    let delegate = ProgressDelegate(limit: asset.size, progress: progress)
-    let (file, response) = try await session.download(from: asset.browser_download_url, delegate: delegate)
-    defer { try? FileManager.default.removeItem(at: file) }
-    try Task.checkCancellation()
-    guard (response as? HTTPURLResponse)?.statusCode == 200,
-          try file.resourceValues(forKeys: [.fileSizeKey]).fileSize == Int(asset.size),
-          try QingTypeContent.digest(of: file) == hash else {
-      throw SettingsError.invalid("下载的组件与官方大小或 SHA-256 不符，已停止安装，请重试。")
-    }
-    try Task.checkCancellation()
-    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("qingtype-download-\(UUID())")
-    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-    do {
-      let target = directory.appendingPathComponent(asset.name)
-      try FileManager.default.moveItem(at: file, to: target)
-      return .init(directory: directory, file: target, sha256: hash, release: release, repository: repository)
-    } catch { try? FileManager.default.removeItem(at: directory); throw error }
+    try await QingTypeResumableDownloader.download(
+      asset: asset, repository: repository, release: release, limit: limit,
+      cacheDirectory: cacheDirectory, configuration: configuration, options: options, progress: progress)
+  }
+
+  static func clearDownloadCache(sha256: String, cacheDirectory: URL? = nil) throws {
+    try QingTypeResumableDownloader.clearCache(sha256: sha256, cacheDirectory: cacheDirectory)
   }
 }
 
@@ -135,7 +171,7 @@ enum QingTypeWanxiang {
   }
   static func filename(schema: String) -> String { "wanxiang-lts-zh-" + (schema == "luna_pinyin" ? "hant" : "hans") + ".gram" }
   static func checkUpdate(schema: String, models: [GrammarAsset], directory: URL) async throws -> Update {
-    let release = try await QingTypeDownloads.release(repository: repository, tag: "LTS")
+    let release = try await QingTypeDownloads.release(repository: repository, tag: "LTS", filename: filename(schema: schema))
     try Task.checkCancellation()
     let worker = Task.detached {
       try inspect(release: release, schema: schema, models: models, directory: directory)

@@ -12,10 +12,10 @@ struct InstallationStatusTests {
     try fm.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? fm.removeItem(at: root) }
 
-    func writeApp(_ app: URL, version: String, bundleID: String = QingTypeAppInstallation.bundleID) throws {
+    func writeApp(_ app: URL, version: String, bundleID: String = QingTypeAppInstallation.bundleID, tag: String? = nil) throws {
       try fm.createDirectory(at: app.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
-      let info: [String: Any] = ["CFBundleIdentifier": bundleID, "CFBundleExecutable": "QingType",
-                                 "CFBundleShortVersionString": version]
+      var info = ["CFBundleIdentifier": bundleID, "CFBundleExecutable": "QingType", "CFBundleShortVersionString": version]
+      info["QingTypeReleaseTag"] = tag
       try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
         .write(to: app.appendingPathComponent("Contents/Info.plist"))
       let binary = app.appendingPathComponent("Contents/MacOS/QingType")
@@ -144,6 +144,38 @@ struct InstallationStatusTests {
     }
     let leftovers = try fm.contentsOfDirectory(atPath: installedDir.path).filter { $0.hasPrefix(".qingtype-stage-") }
     try expect(leftovers.isEmpty, "reinstall must not leave staging directories")
+
+    // A preview upgrade must not be treated as a same-version reinstall.
+    let next = try makeApp("next.app", "0.6.4")
+    try writeApp(next, version: "0.6.4", tag: "v0.6.4-preview.10")
+    status = QingTypeInstallationCheck.inspect(destination: destination, payload: next)
+    try expect(QingTypeInstallationCheck.action(for: status) == .reinstall, "an untagged same-version install still needs confirmation")
+    try writeApp(destination, version: "0.6.4", tag: "v0.6.4-preview.2")
+    status = QingTypeInstallationCheck.inspect(destination: destination, payload: next)
+    try expect(QingTypeInstallationCheck.action(for: status) == .update, "a newer preview updates the installed input service")
+    let reverse = QingTypeInstallationCheck.inspect(destination: next, payload: destination)
+    try expect(QingTypeInstallationCheck.action(for: reverse) == .blockedNewer, "an older preview cannot replace a newer input service")
+    let rejectedBackup = root.appendingPathComponent("older-preview")
+    var denied = false
+    do {
+      try await QingTypeAppInstallation.install(source: destination, destination: next, backups: rejectedBackup, activate: {})
+    } catch { denied = true }
+    try expect(denied && !fm.fileExists(atPath: rejectedBackup.path), "a preview downgrade is blocked before changing files")
+    var reachedActivation = false
+    do {
+      try await QingTypeAppInstallation.install(source: next, destination: destination, backups: root.appendingPathComponent("preview-failed")) {
+        try QingTypeInstallationCheck.verify(destination: destination, expectedVersion: "0.6.4-preview.10")
+        reachedActivation = true
+        throw SettingsError.invalid("injected activation failure")
+      }
+    } catch {}
+    try expect(reachedActivation && (try QingTypeAppInstallation.version(at: destination)) == "0.6.4-preview.2",
+               "a failed activation restores the earlier preview")
+    try await QingTypeAppInstallation.install(source: next, destination: destination, backups: root.appendingPathComponent("preview-ok"), activate: {})
+    status = QingTypeInstallationCheck.inspect(destination: destination, payload: next)
+    try expect(status.installedVersion == "0.6.4-preview.10" && QingTypeInstallationCheck.action(for: status) == .deployOnly,
+               "after a preview upgrade the exact payload only needs redeployment")
+    print("PASS: preview upgrade, downgrade protection, activation rollback, and exact build detection")
 
     // A second transactional install cannot run concurrently.
     do {

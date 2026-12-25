@@ -20,7 +20,7 @@ enum QingTypeRimeIceUpdates {
   static let downloadLimit: Int64 = 128 * 1024 * 1024
 
   static func check(installed: RimeIceAsset?, directory: URL, session: URLSession? = nil) async throws -> QingTypeRimeIceUpdate {
-    let release = try await QingTypeDownloads.release(repository: repository, tag: "latest", session: session)
+    let release = try await QingTypeDownloads.release(repository: repository, tag: "latest", filename: filename, session: session)
     try Task.checkCancellation()
     let worker = Task.detached(priority: .utility) {
       try inspect(release: release, installed: installed, directory: directory)

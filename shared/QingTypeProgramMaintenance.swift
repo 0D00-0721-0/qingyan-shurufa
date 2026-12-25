@@ -22,6 +22,10 @@ struct QingTypeUninstallItem {
 
 enum QingTypeProgramMaintenance {
   static func version(at app: URL, kind: QingTypeProgramKind) throws -> String {
+    try build(at: app, kind: kind).display
+  }
+
+  static func build(at app: URL, kind: QingTypeProgramKind) throws -> QingTypeAppVersion {
     guard (try? app.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true else {
       throw SettingsError.invalid("程序路径包含符号链接，操作已停止。")
     }
@@ -31,10 +35,10 @@ enum QingTypeProgramMaintenance {
       throw SettingsError.invalid("程序内容指向应用包以外，操作已停止。")
     }
     let info = try PropertyListSerialization.propertyList(from: Data(contentsOf: app.appendingPathComponent("Contents/Info.plist")), format: nil) as? [String: Any]
-    guard info?["CFBundleIdentifier"] as? String == kind.bundleID,
-          info?["CFBundleExecutable"] as? String == kind.executable,
-          let version = info?["CFBundleShortVersionString"] as? String,
-          version.range(of: "^[0-9]+\\.[0-9]+\\.[0-9]+$", options: .regularExpression) != nil,
+    guard let info, info["CFBundleIdentifier"] as? String == kind.bundleID,
+          info["CFBundleExecutable"] as? String == kind.executable,
+          let version = QingTypeAppVersion(info: info),
+          version.number.range(of: #"^[0-9]+\.[0-9]+\.[0-9]+\z"#, options: .regularExpression) != nil,
           FileManager.default.isExecutableFile(atPath: app.appendingPathComponent("Contents/MacOS/" + kind.executable).path) else {
       throw SettingsError.invalid("清言程序身份或版本不正确。")
     }
@@ -52,15 +56,15 @@ enum QingTypeProgramMaintenance {
                                  allowDowngrade: Bool = false,
                                  validate: (URL) throws -> Void) throws -> QingTypeAppUpdateReceipt {
     let fm = FileManager.default
-    let incoming = try version(at: source, kind: .application)
+    let incoming = try build(at: source, kind: .application)
     try validate(source)
     guard source.resolvingSymlinksInPath() != destination.resolvingSymlinksInPath(),
           (try? destination.deletingLastPathComponent().resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true else {
       throw SettingsError.invalid("程序更新路径无效。")
     }
-    let previousVersion = try version(at: destination, kind: .application)
+    let previousVersion = try build(at: destination, kind: .application)
     try validate(destination)
-    guard allowDowngrade || incoming.compare(previousVersion, options: .numeric) != .orderedAscending else {
+    guard allowDowngrade || incoming.compare(previousVersion) != .orderedAscending else {
       throw SettingsError.invalid("安装包比当前清言版本旧，已停止更新。")
     }
     try fm.createDirectory(at: backups, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -72,7 +76,8 @@ enum QingTypeProgramMaintenance {
     let previous = destination.deletingLastPathComponent().appendingPathComponent(".qingtype-previous-\(UUID())")
     defer { try? fm.removeItem(at: stage) }
     try fm.copyItem(at: source, to: stage)
-    _ = try version(at: stage, kind: .application); try validate(stage)
+    guard try build(at: stage, kind: .application) == incoming else { throw SettingsError.invalid("暂存的清言版本与来源不一致。") }
+    try validate(stage)
     try fm.moveItem(at: destination, to: previous)
     var installed = false
     do {
@@ -88,7 +93,8 @@ enum QingTypeProgramMaintenance {
     // A verified archive already exists. Cleanup failure must not turn an
     // installed update into an unrecorded failure without a recovery receipt.
     try? fm.removeItem(at: previous)
-    return .init(destination: destination.path, archive: archive.path, archiveSHA256: archiveSHA256, previousVersion: previousVersion, version: incoming)
+    return .init(destination: destination.path, archive: archive.path, archiveSHA256: archiveSHA256,
+                 previousVersion: previousVersion.display, version: incoming.display)
   }
 
   static func restoreApplication(_ receipt: QingTypeAppUpdateReceipt, validate: (URL) throws -> Void) throws {

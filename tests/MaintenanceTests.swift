@@ -13,9 +13,10 @@ struct MaintenanceTests {
       do { try block() } catch { checks += 1; return }
       throw SettingsError.invalid("Expected rejected maintenance operation")
     }
-    func app(_ url: URL, version: String, kind: QingTypeProgramKind = .application) throws -> URL {
+    func app(_ url: URL, version: String, kind: QingTypeProgramKind = .application, tag: String? = nil) throws -> URL {
       try fm.createDirectory(at: url.appendingPathComponent("Contents/MacOS"), withIntermediateDirectories: true)
-      let info = ["CFBundleIdentifier": kind.bundleID, "CFBundleExecutable": kind.executable, "CFBundleShortVersionString": version]
+      var info = ["CFBundleIdentifier": kind.bundleID, "CFBundleExecutable": kind.executable, "CFBundleShortVersionString": version]
+      info["QingTypeReleaseTag"] = tag
       try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0).write(to: url.appendingPathComponent("Contents/Info.plist"))
       let executable = url.appendingPathComponent("Contents/MacOS/" + kind.executable)
       try Data("synthetic test bundle \(version)".utf8).write(to: executable)
@@ -56,15 +57,61 @@ struct MaintenanceTests {
     try QingTypeProgramMaintenance.restoreApplication(receipt, validate: validate)
     try expect(try QingTypeProgramMaintenance.version(at: old, kind: .application) == "0.5.0", "verified archive rollback restores the actual old program")
 
-    func release(_ version: String, draft: Bool = false, architecture: String = "arm64") -> QingTypeAppRelease {
-      let tag = "v\(version)-preview.1"
-      return .init(tag_name: tag, draft: draft, prerelease: true,
+    func release(_ version: String, preview: Int? = 1, draft: Bool = false, architecture: String = "arm64") -> QingTypeAppRelease {
+      let tag = "v\(version)" + (preview.map { "-preview.\($0)" } ?? "")
+      return .init(tag_name: tag, draft: draft, prerelease: preview != nil,
                    html_url: URL(string: "https://github.com/0D00-0721-0/qingyan-shurufa/releases/tag/\(tag)")!,
                    assets: [.init(name: "QingType-\(version)-\(architecture).dmg",
                                   browser_download_url: URL(string: "https://github.com/0D00-0721-0/qingyan-shurufa/releases/download/\(tag)/QingType-\(version)-\(architecture).dmg")!,
                                   size: 100, digest: "sha256:" + String(repeating: "a", count: 64))])
     }
     try expect(QingTypeAppUpdates.choose([release("0.6.9"), release("0.6.10")], architecture: "arm64")?.version == "0.6.10", "numeric release ordering selects 0.6.10 after 0.6.9")
+    let p2 = release("0.6.6", preview: 2), p10 = release("0.6.6", preview: 10), stable = release("0.6.6", preview: nil)
+    for releases in [[p2, p10], [p10, p2]] {
+      try expect(QingTypeAppUpdates.choose(releases, architecture: "arm64")?.tag == p10.tag_name,
+                 "preview 10 follows preview 2 regardless of API order")
+    }
+    for releases in [[stable, p10], [p10, stable]] {
+      try expect(QingTypeAppUpdates.choose(releases, architecture: "arm64")?.tag == stable.tag_name,
+                 "a final release supersedes all previews of the same version")
+    }
+    var mismatched = p10
+    mismatched.assets = p2.assets
+    try expect(QingTypeAppUpdates.choose([mismatched], architecture: "arm64") == nil,
+               "the download must belong to the selected tag even when the DMG names match")
+    try expect(QingTypeAppUpdates.issuesURL.absoluteString == "https://github.com/0D00-0721-0/qingyan-shurufa/issues",
+               "issue reports go to the same repository as app updates")
+    let installed = try app(root.appendingPathComponent("p2/清言.app"), version: "0.6.6", tag: p2.tag_name)
+    let incoming = try app(root.appendingPathComponent("p10/清言.app"), version: "0.6.6", tag: p10.tag_name)
+    let current = try QingTypeProgramMaintenance.build(at: installed, kind: .application)
+    guard let update = QingTypeAppUpdates.choose([p10], architecture: "arm64"),
+          let final = QingTypeAppUpdates.choose([stable], architecture: "arm64") else {
+      throw SettingsError.invalid("missing preview or final")
+    }
+    try expect(update.isNewer(than: current) && update.summary(current: current).contains("0.6.6-preview.10"),
+               "the update button and message offer the later preview")
+    try expect(!update.isNewer(than: update.build) && !update.isNewer(than: final.build) && final.isNewer(than: update.build),
+               "a final release upgrades a preview, never the reverse or an identical version")
+    let local = QingTypeAppVersion(info: ["CFBundleShortVersionString": "0.6.6"])
+    try expect(!update.isNewer(than: local) && !final.isNewer(than: local) && !update.isNewer(than: nil),
+               "unknown same-version builds cannot be silently replaced")
+    try expect(update.isNewer(than: QingTypeAppVersion(info: ["CFBundleShortVersionString": "0.6.5"])),
+               "legacy untagged builds can still upgrade to a newer product version")
+    try expect(QingTypeAppVersion(info: ["CFBundleShortVersionString": "0.6.5", "QingTypeReleaseTag": p2.tag_name]) == nil,
+               "a release tag cannot override a different bundle version")
+    let previewReceipt = try QingTypeProgramMaintenance.installApplication(
+      source: incoming, destination: installed, backups: root.appendingPathComponent("preview-backup"), validate: validate)
+    try expect(previewReceipt.previousVersion == "0.6.6-preview.2" && previewReceipt.version == update.build.display,
+               "update receipts distinguish two previews of the same version")
+    try QingTypeProgramMaintenance.restoreApplication(previewReceipt, validate: validate)
+    try expect(try QingTypeProgramMaintenance.build(at: installed, kind: .application) == current,
+               "restoring a preview archive restores the exact earlier tag")
+    try rejects {
+      _ = try QingTypeProgramMaintenance.installApplication(source: installed, destination: incoming,
+        backups: root.appendingPathComponent("preview-downgrade"), validate: validate)
+    }
+    try expect(try QingTypeProgramMaintenance.build(at: incoming, kind: .application) == update.build,
+               "an accidental preview downgrade leaves the newer app intact")
     try expect(QingTypeAppUpdates.choose([release("9.0.0", draft: true), release("0.6.0")], architecture: "arm64")?.version == "0.6.0", "draft releases cannot become update candidates")
     try expect(QingTypeAppUpdates.choose([release("0.6.0", architecture: "x86_64")], architecture: "arm64") == nil, "updates never select the wrong CPU architecture")
     var missingHash = release("0.6.0"); missingHash.assets[0].digest = nil

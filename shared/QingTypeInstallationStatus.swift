@@ -69,7 +69,8 @@ enum QingTypeInstallationCheck {
   static func inspect(destination: URL, payload: URL?,
                       signature: ((URL) throws -> Void)? = nil) -> QingTypeInstallationStatus {
     let manager = FileManager.default
-    let payloadVersion = payload.flatMap { try? QingTypeAppInstallation.version(at: $0) }
+    let payloadBuild = payload.flatMap { try? QingTypeAppInstallation.build(at: $0) }
+    let payloadVersion = payloadBuild?.display
     var problems: [String] = []
     if payload != nil, payloadVersion == nil {
       problems.append("清言应用内嵌的输入法程序不完整。")
@@ -82,12 +83,13 @@ enum QingTypeInstallationCheck {
       return .init(state: .notInstalled, installedVersion: nil, payloadVersion: payloadVersion,
                    problems: problems, leftoverStaging: leftover)
     }
-    var installedVersion: String?
+    var installedBuild: QingTypeAppVersion?
     do {
-      installedVersion = try QingTypeAppInstallation.version(at: destination)
+      installedBuild = try QingTypeAppInstallation.build(at: destination)
     } catch {
       problems.append(error.localizedDescription)
     }
+    let installedVersion = installedBuild?.display
     for relative in requiredFiles where !manager.fileExists(atPath: destination.appendingPathComponent(relative).path) {
       problems.append("缺少 \(relative)。")
     }
@@ -98,19 +100,19 @@ enum QingTypeInstallationCheck {
       return .init(state: .corrupted, installedVersion: installedVersion, payloadVersion: payloadVersion,
                    problems: problems, leftoverStaging: leftover)
     }
-    guard let installed = installedVersion, let expected = payloadVersion else {
+    guard let installed = installedBuild, let expected = payloadBuild else {
       // No embedded payload (for example the settings app running from the
       // input-method copy): the best we can do is redeploy the existing one.
       return .init(state: .installedSameVersion, installedVersion: installedVersion, payloadVersion: payloadVersion,
                    problems: problems, leftoverStaging: leftover)
     }
-    let order = expected.compare(installed, options: .numeric)
+    let order = expected.compare(installed)
     let state: QingTypeInstallationState
     if order == .orderedSame, let payload {
       do { state = try bundleEntries(destination) == bundleEntries(payload) ? .installedSameVersion : .installedDifferentBuild }
       catch { state = .installedDifferentBuild; problems.append("无法确认同版本输入法内容一致：\(error.localizedDescription)") }
     } else { state = order == .orderedDescending ? .installedOlderVersion : .installedNewerVersion }
-    return .init(state: state, installedVersion: installed, payloadVersion: expected,
+    return .init(state: state, installedVersion: installedVersion, payloadVersion: payloadVersion,
                  problems: problems, leftoverStaging: leftover)
   }
 

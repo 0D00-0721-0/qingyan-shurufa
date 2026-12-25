@@ -8,10 +8,10 @@ enum ProgramMaintenanceService {
   static var receiptURL: URL { directory.appendingPathComponent("pending-update.json") }
 
   static func verifySignature(_ app: URL) throws {
-    _ = try QingTypeProgramMaintenance.version(at: app, kind: .application)
+    let build = try QingTypeProgramMaintenance.build(at: app, kind: .application)
     let nested = app.appendingPathComponent("Contents/Resources/InputMethod/QingType.app")
     guard nested.resolvingSymlinksInPath().path.hasPrefix(app.resolvingSymlinksInPath().path + "/") else { throw SettingsError.invalid("输入服务路径越界。") }
-    guard try QingTypeProgramMaintenance.version(at: nested, kind: .inputService) == QingTypeProgramMaintenance.version(at: app, kind: .application) else {
+    guard try QingTypeProgramMaintenance.build(at: nested, kind: .inputService) == build else {
       throw SettingsError.invalid("更新包内的应用和输入服务版本不同。")
     }
     try QingTypeProgramMaintenance.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path])
@@ -57,7 +57,10 @@ enum ProgramMaintenanceService {
     try QingTypeProgramMaintenance.run("/usr/bin/hdiutil", ["attach", "-quiet", "-nobrowse", "-readonly", "-mountpoint", mount.path, download.file.path])
     defer { try? QingTypeProgramMaintenance.run("/usr/bin/hdiutil", ["detach", "-quiet", mount.path]) }
     let source = mount.appendingPathComponent("清言.app")
-    guard try QingTypeProgramMaintenance.version(at: source, kind: .application) == update.version else { throw SettingsError.invalid("安装包版本与发行信息不同。") }
+    guard try QingTypeProgramMaintenance.build(at: source, kind: .application) == update.build,
+          update.isNewer(than: try QingTypeProgramMaintenance.build(at: current, kind: .application)) else {
+      throw SettingsError.invalid("安装包与发行标签不符或当前程序已更新，原程序保留。")
+    }
     let oldTeam = try team(current)
     let newTeam = try team(source)
     if let oldTeam, oldTeam != newTeam { throw SettingsError.invalid("新版签名团队与当前清言不同，已停止更新。") }
