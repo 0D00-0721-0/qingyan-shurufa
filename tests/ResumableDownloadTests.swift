@@ -182,7 +182,8 @@ private final class ProgressCollector: @unchecked Sendable {
 struct ResumableDownloadTests {
   static func main() async throws {
     let fm = FileManager.default
-    let root = fm.temporaryDirectory.appendingPathComponent("qingtype-resumable-tests-\(UUID())")
+    let runID = UUID()
+    let root = fm.temporaryDirectory.appendingPathComponent("qingtype-resumable-tests-\(runID)")
     try fm.createDirectory(at: root, withIntermediateDirectories: false)
     defer { try? fm.removeItem(at: root) }
 
@@ -274,6 +275,56 @@ struct ResumableDownloadTests {
       name: assetName, browser_download_url: officialURL,
       size: Int64(fixture.data.count), digest: "sha256:" + fixture.sha256)
 
+    let resumeOptions = QingTypeDownloadOptions(
+      chunkSize: 32 * 1024, maxConcurrency: 2, requestTimeout: 10, stallTimeout: 10,
+      maxConsecutiveFailuresPerChunk: 3, retryBaseDelay: 0.02, progressInterval: 0.05, statePersistInterval: 0.05)
+    if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--resume-fixture",
+       let parent = UUID(uuidString: CommandLine.arguments[2]) {
+      let cacheDir = fm.temporaryDirectory.appendingPathComponent("qingtype-resumable-tests-\(parent)/cache-resume")
+      let options = resumeOptions
+      let stateURL = cacheDir.appendingPathComponent("\(fixture.sha256).json")
+      let savedBytes = try JSONDecoder().decode(QingTypeDownloadState.self, from: Data(contentsOf: stateURL)).totalWritten
+      // Resume download and verify completed bytes are not requested again.
+      let resumeProgress = ProgressCollector()
+      let bytesServedLock = NSLock()
+      var bytesServedOnResume: Int64 = 0
+      MockDownloadProtocol.reset { proto in
+        guard let url = proto.request.url else { proto.fail(with: URLError(.badURL)); return }
+        if url == officialURL {
+          proto.respondRedirect(to: cdnURL)
+          return
+        }
+        guard let (start, end) = parseRangeHeader(proto.request.value(forHTTPHeaderField: "Range"), total: fixture.data.count) else {
+          proto.respondStatus(400)
+          return
+        }
+        let chunk = fixture.data.subdata(in: start..<(end + 1))
+        bytesServedLock.withLock { bytesServedOnResume += Int64(chunk.count) }
+        proto.streamData(
+          status: 206,
+          headers: ["Content-Range": "bytes \(start)-\(end)/\(fixture.data.count)", "Content-Length": "\(chunk.count)"],
+          payload: chunk, sliceSize: 8 * 1024, delayPerSlice: 0.01)
+      }
+
+      let resumed = try await QingTypeDownloads.download(
+        asset: asset, repository: repo, release: "LTS", limit: QingTypeWanxiang.downloadLimit,
+        cacheDirectory: cacheDir, configuration: mockConfig(options: options), options: options
+      ) { resumeProgress.append($0) }
+      defer { try? fm.removeItem(at: resumed.directory) }
+
+      try expect(try Data(contentsOf: resumed.file) == fixture.data,
+                 "resumed download produces byte-identical verified file")
+      let expectedRemaining = Int64(fixture.data.count) - savedBytes
+      let served = bytesServedLock.withLock { bytesServedOnResume }
+      try expect(served == expectedRemaining,
+                 "resume only transfers remaining bytes (\(served) == \(expectedRemaining)), never redownloading completed chunks")
+      let firstResumeEvent = resumeProgress.snapshot().first
+      try expect(firstResumeEvent?.received == savedBytes && firstResumeEvent?.resumedBytes == savedBytes && firstResumeEvent?.bytesPerSecond == nil,
+                 "initial resume progress shows saved offset immediately without inflating live speed")
+      print("PASS: fresh process resumed only the remaining bytes and verified the complete fixture")
+      return
+    }
+
     // 4. Multi-chunk concurrent download with 302 redirect, live progress/speed/ETA and cache cleanup.
     do {
       let cacheDir = root.appendingPathComponent("cache-concurrent")
@@ -337,9 +388,7 @@ struct ResumableDownloadTests {
     // 5. Resumable download: cancel mid-flight (with partial chunk progress), resume without re-downloading completed bytes.
     do {
       let cacheDir = root.appendingPathComponent("cache-resume")
-      let options = QingTypeDownloadOptions(
-        chunkSize: 32 * 1024, maxConcurrency: 2, requestTimeout: 10, stallTimeout: 10,
-        maxConsecutiveFailuresPerChunk: 3, retryBaseDelay: 0.02, progressInterval: 0.05, statePersistInterval: 0.05)
+      let options = resumeOptions
 
       let signalLock = NSLock()
       var reachedHalf = false
@@ -410,43 +459,15 @@ struct ResumableDownloadTests {
       try expect(savedBytes >= 96 * 1024 + 16 * 1024 && savedBytes < Int64(fixture.data.count),
                  "saved resume state retains completed chunks and mid-chunk written bytes (\(savedBytes))")
 
-      // Resume download and verify completed bytes are not requested again.
-      let resumeProgress = ProgressCollector()
-      let bytesServedLock = NSLock()
-      var bytesServedOnResume: Int64 = 0
-      MockDownloadProtocol.reset { proto in
-        guard let url = proto.request.url else { proto.fail(with: URLError(.badURL)); return }
-        if url == officialURL {
-          proto.respondRedirect(to: cdnURL)
-          return
-        }
-        guard let (start, end) = parseRangeHeader(proto.request.value(forHTTPHeaderField: "Range"), total: fixture.data.count) else {
-          proto.respondStatus(400)
-          return
-        }
-        let chunk = fixture.data.subdata(in: start..<(end + 1))
-        bytesServedLock.withLock { bytesServedOnResume += Int64(chunk.count) }
-        proto.streamData(
-          status: 206,
-          headers: ["Content-Range": "bytes \(start)-\(end)/\(fixture.data.count)", "Content-Length": "\(chunk.count)"],
-          payload: chunk, sliceSize: 8 * 1024, delayPerSlice: 0.01)
-      }
-
-      let resumed = try await QingTypeDownloads.download(
-        asset: asset, repository: repo, release: "LTS", limit: QingTypeWanxiang.downloadLimit,
-        cacheDirectory: cacheDir, configuration: mockConfig(options: options), options: options
-      ) { resumeProgress.append($0) }
-      defer { try? fm.removeItem(at: resumed.directory) }
-
-      try expect(try Data(contentsOf: resumed.file) == fixture.data,
-                 "resumed download produces byte-identical verified file")
-      let expectedRemaining = Int64(fixture.data.count) - savedBytes
-      let served = bytesServedLock.withLock { bytesServedOnResume }
-      try expect(served == expectedRemaining,
-                 "resume only transfers remaining bytes (\(served) == \(expectedRemaining)), never redownloading completed chunks")
-      let firstResumeEvent = resumeProgress.snapshot().first
-      try expect(firstResumeEvent?.received == savedBytes && firstResumeEvent?.resumedBytes == savedBytes && firstResumeEvent?.bytesPerSecond == nil,
-                 "initial resume progress shows saved offset immediately without inflating live speed")
+      // A new process cannot rely on retained URLSession or in-memory offsets.
+      let child = Process()
+      child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+      child.arguments = ["--resume-fixture", runID.uuidString]
+      try child.run()
+      child.waitUntilExit()
+      try expect(child.terminationStatus == 0, "a fresh process resumes a partially written chunk from disk")
+      try expect(!fm.fileExists(atPath: stateURL.path) && !fm.fileExists(atPath: partURL.path),
+                 "cross-process completion removes both partial files")
     }
 
     // 6. Fault tolerance: mid-chunk disconnect, stall watchdog timeout, expired CDN 403 refresh, and HTTP 503 retry.

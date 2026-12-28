@@ -43,6 +43,30 @@ enum QingTypeSystemDiagnostics {
     return Int(String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
   }
 
+  private struct Latency {
+    var count = 0
+    var samples: [Double] = []
+
+    mutating func record(since start: UInt64) {
+      let ms = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+      count += 1
+      if samples.count < 8192 { samples.append(ms) }
+      else {
+        let slot = Int.random(in: 0..<count)
+        if slot < samples.count { samples[slot] = ms }
+      }
+    }
+
+    var summary: [String: Any] {
+      let sorted = samples.sorted()
+      func percentile(_ fraction: Double) -> Double {
+        sorted.isEmpty ? 0 : sorted[min(sorted.count - 1, Int(Double(sorted.count) * fraction))]
+      }
+      return ["count": count, "sampleCount": samples.count, "p50MS": percentile(0.5),
+              "p95MS": percentile(0.95), "p99MS": percentile(0.99)]
+    }
+  }
+
   static func stress(api: RimeApi_stdbool, cycles: Int, minimumSeconds: Double = 0) -> Bool {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("qingtype-stress-\(UUID())")
     var initialized = false
@@ -65,6 +89,7 @@ enum QingTypeSystemDiagnostics {
       var times: [Double] = []
       var totalMS = 0.0, measuredCycles = 0
       var verifiedCommits = 0, editedCompositions = 0, cancelledCompositions = 0
+      var typing = Latency(), longTyping = Latency(), backspace = Latency(), sessionRestart = Latency()
       var selected: Int?
       presenter.onSelect = { index in
         if api.select_candidate(session, index) { selected = index }
@@ -90,15 +115,50 @@ enum QingTypeSystemDiagnostics {
         else { memory[memory.count - 1] = point; memoryTruncated = true }
       }
       var index = 0
+      // Time key processing through the offscreen candidate layout, without
+      // posting events to IMK, switching apps or including display refresh.
+      func timedKey(_ key: Int32, into metric: inout Latency) throws {
+        let start = DispatchTime.now().uptimeNanoseconds
+        _ = api.process_key(session, key, 0)
+        var context = RimeContext_stdbool.rimeStructInit()
+        guard api.get_context(session, &context) else { throw SettingsError.invalid("无法读取压力测试候选。") }
+        defer { _ = api.free_context(&context) }
+        let menu = context.menu
+        let items = (0..<Int(menu.num_candidates)).map { menu.candidates[$0].text.map { String(cString: $0) } ?? "" }
+        let base = Int(menu.page_no) * Int(menu.page_size)
+        let highlight = Int(menu.highlighted_candidate_index)
+        let batch = QingTypeCandidateSource.collapsedBatch(api: api, session: session, pageCandidates: items,
+          startingAt: base, highlightedOffset: highlight, pageSize: settings.pageSize, lastPage: menu.is_last_page)
+        presenter.update(candidates: batch.candidates, highlighted: base + highlight, hasMore: batch.hasMore,
+                         settings: QingTypeCandidateSettings(settings),
+                         caretRect: NSRect(x: 300, y: 500, width: 0, height: 24),
+                         composition: context.composition.preedit.map { String(cString: $0) } ?? "")
+        if index >= 100 { metric.record(since: start) }
+      }
       while index < cycles + 100 || elapsed() < minimumSeconds {
         try autoreleasepool {
+          if index > 0 && index.isMultiple(of: 50) {
+            let start = DispatchTime.now().uptimeNanoseconds
+            presenter.hide()
+            guard api.destroy_session(session), !api.find_session(session) else {
+              throw SettingsError.invalid("旧压力测试会话未释放。")
+            }
+            session = api.create_session()
+            guard session != 0, api.select_schema(session, settings.schema) else {
+              throw SettingsError.invalid("重建压力测试会话失败。")
+            }
+            if index >= 100 { sessionRestart.record(since: start) }
+          }
           let start = DispatchTime.now().uptimeNanoseconds
           _ = api.process_key(session, Int32(XK_Escape), 0)
           let input = words[index % words.count]
-          for key in input.utf8 { _ = api.process_key(session, Int32(key), 0) }
+          for key in input.utf8 {
+            if input.utf8.count > 12 { try timedKey(Int32(key), into: &longTyping) }
+            else { try timedKey(Int32(key), into: &typing) }
+          }
           if index % 7 == 0 {
-            _ = api.process_key(session, Int32(Character("x").asciiValue!), 0)
-            _ = api.process_key(session, Int32(XK_BackSpace), 0)
+            for key in "xue".utf8 { try timedKey(Int32(key), into: &typing) }
+            for _ in 0..<3 { try timedKey(XK_BackSpace, into: &backspace) }
             guard api.get_input(session).map({ String(cString: $0) }) == input else {
               throw SettingsError.invalid("压力测试退格后的输入不一致。")
             }
@@ -127,6 +187,7 @@ enum QingTypeSystemDiagnostics {
             let text = commit.text.map { String(cString: $0) }
             _ = api.free_commit(&commit)
             guard text == expected else { throw SettingsError.invalid("压力测试上屏文字与候选不一致。") }
+            presenter.hide()
             if index >= 100 { verifiedCommits += 1 }
           }
           if index >= 100 {
@@ -150,11 +211,13 @@ enum QingTypeSystemDiagnostics {
       presenter.hide()
       try sampleMemory()
       let sorted = times.sorted()
-      let report: [String: Any] = ["format": "org.qingtype.engine-stress", "formatVersion": 2, "workloadVersion": 2,
+      let report: [String: Any] = ["format": "org.qingtype.engine-stress", "formatVersion": 2, "workloadVersion": 3,
         "cycles": measuredCycles, "requestedCycles": cycles, "minimumSeconds": minimumSeconds, "elapsedSeconds": elapsed(),
         "dataIsolated": true, "hostKeyboardEvents": false, "optionalModelLoaded": false,
-        "realApplicationInputVerified": false,
+        "realApplicationInputVerified": false, "candidateButtonsCreated": presenter.window.createdCellCount,
         "verifiedCommits": verifiedCommits, "editedCompositions": editedCompositions, "cancelledCompositions": cancelledCompositions,
+        "offscreenLatency": ["typing": typing.summary, "longTyping": longTyping.summary,
+                             "backspace": backspace.summary, "sessionRestart": sessionRestart.summary],
         "averageEngineAndLayoutMS": totalMS / Double(measuredCycles),
         "p95EngineAndLayoutMS": sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.95))],
         "latencySampleCount": times.count, "latencySampling": "reservoir-up-to-8192",

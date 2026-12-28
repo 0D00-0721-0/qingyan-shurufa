@@ -37,6 +37,23 @@ class EngineMemoryTests(unittest.TestCase):
         self.assertLessEqual(len(self.report['memorySamples']), 1024)
         self.assertGreater(self.report['averageEngineAndLayoutMS'], 0)
 
+    def test_offscreen_key_timings_and_session_recreation(self):
+        r = self.report
+        latency = r['offscreenLatency']
+        self.assertEqual(r['workloadVersion'], 3)
+        # Include the 100 warm-up cycles. Rebuilding every visible button
+        # for each key would exceed this budget by more than an order of magnitude.
+        self.assertGreater(r['candidateButtonsCreated'], 0)
+        self.assertLess(r['candidateButtonsCreated'], 64 + 4 * (r['cycles'] + 100))
+        self.assertEqual(latency['backspace']['count'], r['editedCompositions'] * 3)
+        self.assertGreaterEqual(latency['sessionRestart']['count'], 2)
+        for name in ['typing', 'longTyping', 'backspace', 'sessionRestart']:
+            sample = latency[name]
+            self.assertLessEqual(sample['sampleCount'], 8192)
+            self.assertGreater(sample['p50MS'], 0)
+            self.assertLessEqual(sample['p50MS'], sample['p95MS'])
+            self.assertLessEqual(sample['p95MS'], sample['p99MS'])
+
     def test_invalid_duration_is_rejected(self):
         for duration in ['-1', 'nan', 'inf', '601', 'bad']:
             with self.subTest(duration=duration):
