@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Yams
 
@@ -16,6 +17,21 @@ struct PersonalDictionaryTests {
       do { try operation() } catch { checks += 1; return }
       throw SettingsError.invalid("FAIL: accepted invalid content: \(name)")
     }
+    // Exercise FileHandle outside an ambient autorelease pool. Comments
+    // produce no retained words, isolating the cost of streaming input.
+    let memoryURL = root.appendingPathComponent("comments.csv")
+    let block = Data(("#" + String(repeating: "a", count: 65_534) + "\n").utf8)
+    FileManager.default.createFile(atPath: memoryURL.path, contents: nil)
+    let handle = try FileHandle(forWritingTo: memoryURL)
+    for _ in 0..<1024 { try handle.write(contentsOf: block) }
+    try handle.close()
+    var baseline = rusage(), peak = rusage()
+    getrusage(RUSAGE_SELF, &baseline)
+    let comments = try QingTypePersonalDictionary.preview(url: memoryURL)
+    getrusage(RUSAGE_SELF, &peak)
+    try expect(comments.ignoredLines == 1024 && comments.rows.isEmpty &&
+               peak.ru_maxrss - baseline.ru_maxrss < 32 * 1024 * 1024,
+               "64 MiB of comments must not retain file-sized input buffers")
     let original = try PersonalWord(text: "  绿洲  ", pinyin: "  LÜ  ZHOU  ", weight: 2000).normalized()
     try expect(original.text == "绿洲" && original.pinyin == "lv zhou", "normalization preserves Unicode and canonicalizes pinyin")
     try expect(PersonalWord.normalizePinyin("nu:'er") == "nv er", "u-colon and apostrophe normalize")
@@ -61,6 +77,32 @@ struct PersonalDictionaryTests {
     try expect(try QingTypePersonalDictionary.preview(url: tsv).rows.first?.word?.weight == 42, "UTF-16 BOM imports from disk")
     try Data([0xff, 0x00, 0xfe]).write(to: root.appendingPathComponent("bad.csv"))
     try rejects({ _ = try QingTypePersonalDictionary.preview(url: root.appendingPathComponent("bad.csv")) }, "invalid encoding")
+    let split = root.appendingPathComponent("split.csv")
+    // Deliberately split scalars, escaped quotes and CRLF at 64 KiB.
+    let utf8 = "#" + String(repeating: "a", count: 65_533) + "\n词语甲,ci yu jia,1\r\n"
+    try Data(utf8.utf8).write(to: split)
+    try expect(try QingTypePersonalDictionary.preview(url: split).rows.first?.word?.text == "词语甲",
+               "split UTF-8 scalars survive block boundaries")
+    for encoding in [String.Encoding.utf16LittleEndian, .utf16BigEndian] {
+      let text = "\u{feff}#" + String(repeating: "a", count: 32_764) + "\n𠀀词,ci,7"
+      try text.data(using: encoding)!.write(to: split)
+      let result = try QingTypePersonalDictionary.preview(url: split)
+      try expect(result.rows.count == 1 && result.rows.first?.word?.text == "𠀀词",
+                 "split UTF-16 surrogate pairs survive either byte order")
+    }
+    for (count, suffix) in [(65_534, "\r\n\"a\"\"b\",ci,1"), (65_531, "\n\"a\"\"b\",ci,1")] {
+      try Data(("#" + String(repeating: "x", count: count) + suffix).utf8).write(to: split)
+      let result = try QingTypePersonalDictionary.preview(url: split)
+      try expect(result.ignoredLines == 1 && result.rows.count == 1 &&
+                 result.rows[0].word?.text == "a\"b" && result.rows[0].line == 2,
+                 "escaped quotes and CRLF maintain state across blocks")
+    }
+    for invalid: [UInt8] in [[0xe5, 0xad], [0xff, 0xfe, 0x61], [0xfe, 0xff, 0xd8, 0x00]] {
+      try Data(invalid).write(to: split)
+      try rejects({ _ = try QingTypePersonalDictionary.preview(url: split) }, "truncated final scalar")
+    }
+    try Data(("\"" + String(repeating: "a", count: 1_048_576)).utf8).write(to: split)
+    try rejects({ _ = try QingTypePersonalDictionary.preview(url: split) }, "unbounded CSV record")
     let report = String(decoding: QingTypePersonalDictionary.inspectionReport(keep), as: UTF8.self)
     try expect(report.contains("失败") && report.contains("拼音应为"), "inspection export includes every failed row and reason")
 
@@ -246,6 +288,36 @@ struct PersonalDictionaryTests {
     try expect(queryState.update(words: updatedWords, sourceVersion: 2, query: "", sort: .weight) &&
                queryState.sortComputeCount == 3 && queryState.visibleWords.first?.text == "新词",
                "bumping sourceVersion refreshes sorted and filtered results")
+
+    let snapshot = queryState
+    let stale = Task {
+      try await snapshot.results(for: .init(sourceVersion: 2, query: "l", sort: .weight), words: updatedWords)
+    }
+    stale.cancel()
+    do {
+      _ = try await stale.value
+      throw SettingsError.invalid("cancelled search returned a result")
+    } catch is CancellationError { checks += 1 }
+    let latest = try await snapshot.results(for: .init(sourceVersion: 2, query: "lü", sort: .weight), words: updatedWords)
+    try expect(latest.visibleWords.map(\.text) == ["绿洲"] && latest.sortComputeCount == snapshot.sortComputeCount,
+               "the latest debounced request reuses the index and returns matching IDs only")
+    let exported = try await QingTypePersonalDictionary.background {
+      (Thread.isMainThread, try QingTypePersonalDictionary.export(sampleWords, format: .tsv))
+    }
+    try expect(!exported.0 && exported.1 == QingTypePersonalDictionary.export(sampleWords, format: .tsv),
+               "the background export preserves sorted bytes off the main thread")
+    for (existing, incoming) in [(fullWords, preview), ([], fullPreview)] {
+      var probes = 0
+      do {
+        _ = try QingTypePersonalDictionary.merge(incoming, into: existing, policy: .higherWeight) {
+          probes += 1
+          if probes == 3 { throw CancellationError() }
+        }
+        throw SettingsError.invalid("cancelled merge unexpectedly completed")
+      } catch is CancellationError {
+        try expect(probes == 3, "policy cancellation interrupts both indexing and row processing")
+      }
+    }
 
     // Issue 06: PersonalImportMergeCache avoids repeating merge() across SwiftUI re-renders.
     var mergeCache = PersonalImportMergeCache(preview: preview, existing: [original])

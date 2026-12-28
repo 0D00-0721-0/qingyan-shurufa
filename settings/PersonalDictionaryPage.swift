@@ -2,31 +2,6 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-@MainActor
-private final class PersonalDictionaryListStore: ObservableObject {
-  private var queryState = PersonalWordQueryState()
-
-  var visibleWords: [PersonalWord] { queryState.visibleWords }
-  var visibleIDs: Set<UUID> { queryState.visibleIDs }
-  var visibleByID: [UUID: PersonalWord] { queryState.visibleByID }
-
-  init(model: SettingsModel) {
-    queryState.update(
-      words: model.settings.personalWords,
-      sourceVersion: model.personalWordsRevision,
-      query: "",
-      sort: .pinyin
-    )
-  }
-
-  @discardableResult
-  func refresh(words: [PersonalWord], sourceVersion: Int, query: String, sort: PersonalWordSort) -> Bool {
-    guard queryState.needsUpdate(sourceVersion: sourceVersion, query: query, sort: sort) else { return false }
-    objectWillChange.send()
-    return queryState.update(words: words, sourceVersion: sourceVersion, query: query, sort: sort)
-  }
-}
-
 struct PersonalDictionaryPage: View {
   @ObservedObject var model: SettingsModel
   @State private var query = ""
@@ -34,19 +9,20 @@ struct PersonalDictionaryPage: View {
   @State private var selection = Set<UUID>()
   @State private var editor: PersonalWord?
   @State private var preview: PersonalImportPreview?
-  @StateObject private var listStore: PersonalDictionaryListStore
+  @State private var queryState = PersonalWordQueryState()
 
-  init(model: SettingsModel) {
-    self.model = model
-    _listStore = StateObject(wrappedValue: PersonalDictionaryListStore(model: model))
+  private var request: PersonalWordQueryState.Request {
+    .init(sourceVersion: model.personalWordsRevision, query: query, sort: sort)
   }
 
   private var selectedWord: PersonalWord? {
-    selection.count == 1 ? selection.first.flatMap { listStore.visibleByID[$0] } : nil
+    selection.count == 1 ? selection.first.flatMap { queryState.visibleByID[$0] } : nil
   }
 
   var body: some View {
-    let words = listStore.visibleWords
+    let words = queryState.visibleWords
+    let requested = request
+    let pending = queryState.needsUpdate(sourceVersion: requested.sourceVersion, query: query, sort: sort)
     VStack(alignment: .leading, spacing: 14) {
       if model.settings.personalWords.isEmpty {
         SettingsEmptyState(item: .personal, title: "添加第一条个人词语", note: "手动填写词语、拼音和词频，或从 CSV、TSV、TXT 文件导入。") {
@@ -63,11 +39,11 @@ struct PersonalDictionaryPage: View {
         }
         HStack(spacing: 12) {
           Button("新增", systemImage: "plus", action: addWord)
-          Button("编辑", systemImage: "pencil") { editor = selectedWord }.disabled(selectedWord == nil)
+          Button("编辑", systemImage: "pencil") { editor = selectedWord }.disabled(pending || selectedWord == nil)
           Button("删除", systemImage: "minus") {
             model.settings.personalWords.removeAll { selection.contains($0.id) }
             selection = []
-          }.disabled(selection.isEmpty)
+          }.disabled(pending || selection.isEmpty)
           Spacer(minLength: 0)
           Button("导入…", systemImage: "square.and.arrow.down", action: chooseImport)
           Menu {
@@ -77,7 +53,9 @@ struct PersonalDictionaryPage: View {
           } label: { Label("导出", systemImage: "square.and.arrow.up") }
             .disabled(model.settings.personalWords.isEmpty)
         }.controlSize(.small)
-        if words.isEmpty {
+        if pending && words.isEmpty {
+          ProgressView("正在整理词条…").frame(maxWidth: .infinity, minHeight: 215)
+        } else if words.isEmpty {
           ContentUnavailableView {
             Label("没有匹配的词条", systemImage: "magnifyingglass")
           } description: {
@@ -90,11 +68,12 @@ struct PersonalDictionaryPage: View {
             TableColumn("词语", value: \.text).width(min: 120)
             TableColumn("拼音", value: \.pinyin).width(min: 140)
             TableColumn("词频") { Text(String($0.weight)).monospacedDigit() }.width(85)
-          }.frame(height: 320)
+          }.frame(height: 320).disabled(pending)
         }
         HStack {
           Text("\(model.settings.personalWords.count) 条词语\(query.isEmpty ? "" : " · 显示 \(words.count) 条")")
           Spacer()
+          if pending { ProgressView().controlSize(.small) }
           if !selection.isEmpty { Text("已选择 \(selection.count) 条") }
         }.font(.caption).foregroundStyle(.secondary)
       }
@@ -104,10 +83,21 @@ struct PersonalDictionaryPage: View {
         .font(.caption).foregroundStyle(.secondary)
     }
     .disabled(model.busy || model.loadFailed)
-    .onAppear(perform: refreshVisibleWords)
-    .onChange(of: query) { _, _ in refreshVisibleWords() }
-    .onChange(of: sort) { _, _ in refreshVisibleWords() }
-    .onChange(of: model.personalWordsRevision) { _, _ in refreshVisibleWords() }
+    .task(id: requested) {
+      if model.settings.personalWords.isEmpty && !query.isEmpty { query = ""; return }
+      guard pending else { return }
+      do {
+        let next = try await queryState.results(for: requested, words: model.settings.personalWords)
+        guard !Task.isCancelled, request == requested else { return }
+        queryState = next
+        selection.formIntersection(next.visibleIDs)
+      } catch is CancellationError {
+        return
+      } catch {
+        model.failed = true
+        model.message = error.localizedDescription
+      }
+    }
     .sheet(item: $editor) { value in
       PersonalWordEditor(word: value) { word in
         model.settings.personalWords = try QingTypePersonalDictionary.upsert(word, in: model.settings.personalWords)
@@ -121,21 +111,6 @@ struct PersonalDictionaryPage: View {
         model.message = "\(result.summary)。点击“保存并应用”后生效。"
         preview = nil
       }
-    }
-  }
-
-  private func refreshVisibleWords() {
-    let changed = listStore.refresh(
-      words: model.settings.personalWords,
-      sourceVersion: model.personalWordsRevision,
-      query: query,
-      sort: sort
-    )
-    if changed {
-      selection.formIntersection(listStore.visibleIDs)
-    }
-    if model.settings.personalWords.isEmpty && !query.isEmpty {
-      query = ""
     }
   }
 
@@ -161,13 +136,21 @@ struct PersonalDictionaryPage: View {
   }
 
   private func exportWords(_ format: PersonalDictionaryFormat) {
-    do {
-      let data = try QingTypePersonalDictionary.export(model.settings.personalWords, format: format)
-      if try PersonalDictionarySavePanel.write(data, name: "清言个人词库.\(format.rawValue)", extension: format.rawValue) {
+    guard let url = PersonalDictionarySavePanel.destination(name: "清言个人词库.\(format.rawValue)",
+                                                            extension: format.rawValue) else { return }
+    let words = model.settings.personalWords
+    model.busy = true
+    Task {
+      defer { model.busy = false }
+      do {
+        try await QingTypePersonalDictionary.background {
+          let data = try QingTypePersonalDictionary.export(words, format: format)
+          try data.write(to: url, options: .atomic)
+        }
         model.failed = false
-        model.message = "已导出 \(model.settings.personalWords.count) 条个人词语。"
-      }
-    } catch { model.failed = true; model.message = error.localizedDescription }
+        model.message = "已导出 \(words.count) 条个人词语。"
+      } catch { model.failed = true; model.message = error.localizedDescription }
+    }
   }
 }
 
@@ -223,7 +206,9 @@ private struct PersonalImportSheet: View {
   @State private var mergeCache: PersonalImportMergeCache
   @State private var currentResult: PersonalImportResult?
   @State private var previewDecisions: [PersonalImportDecision] = []
-  @State private var computing = false
+  @State private var resultPolicy: PersonalImportPolicy?
+  @State private var exporting = false
+  private var computing: Bool { resultPolicy != policy }
   @State private var exportError: String?
 
   init(preview: PersonalImportPreview, existing: [PersonalWord], onImport: @escaping (PersonalImportResult) -> Void) {
@@ -264,11 +249,19 @@ private struct PersonalImportSheet: View {
       if let exportError { Text(exportError).font(.caption).foregroundStyle(.red) }
       HStack {
         Button("导出检查报告…") {
-          guard let result = currentResult, !computing else { return }
-          do {
-            _ = try PersonalDictionarySavePanel.write(QingTypePersonalDictionary.inspectionReport(result), name: "词库导入检查.csv", extension: "csv")
-          } catch { exportError = error.localizedDescription }
-        }.disabled(currentResult == nil || computing)
+          guard let result = currentResult, !computing,
+                let url = PersonalDictionarySavePanel.destination(name: "词库导入检查.csv", extension: "csv") else { return }
+          exporting = true
+          exportError = nil
+          Task {
+            defer { exporting = false }
+            do {
+              try await QingTypePersonalDictionary.background {
+                try QingTypePersonalDictionary.inspectionReport(result).write(to: url, options: .atomic)
+              }
+            } catch { exportError = error.localizedDescription }
+          }
+        }.disabled(currentResult == nil || computing || exporting)
         Spacer()
         Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
         Button("导入到编辑区") {
@@ -278,36 +271,40 @@ private struct PersonalImportSheet: View {
       }
     }
     .padding(24).frame(width: 650)
-    .task(id: policy) {
-      if let cached = mergeCache.cachedResult(for: policy) {
-        currentResult = cached
-        previewDecisions = Array(cached.decisions.prefix(500))
-        computing = false
-        return
+    .task(id: policy) { [selectedPolicy = policy] in
+      guard !Task.isCancelled, policy == selectedPolicy else { return }
+      let computed: PersonalImportResult
+      if let cached = mergeCache.cachedResult(for: selectedPolicy) {
+        computed = cached
+      } else {
+        let preview = self.preview
+        let existing = self.existing
+        do {
+          computed = try await QingTypePersonalDictionary.background {
+            try QingTypePersonalDictionary.merge(preview, into: existing, policy: selectedPolicy,
+                                                 checkCancellation: Task.checkCancellation)
+          }
+        } catch is CancellationError {
+          return
+        } catch {
+          exportError = error.localizedDescription
+          return
+        }
+        guard !Task.isCancelled, policy == selectedPolicy else { return }
+        mergeCache.store(computed, for: selectedPolicy)
       }
-      computing = true
-      let preview = self.preview
-      let existing = self.existing
-      let selectedPolicy = self.policy
-      let computed = await Task.detached(priority: .userInitiated) {
-        QingTypePersonalDictionary.merge(preview, into: existing, policy: selectedPolicy)
-      }.value
-      guard !Task.isCancelled else { return }
-      mergeCache.store(computed, for: selectedPolicy)
       currentResult = computed
       previewDecisions = Array(computed.decisions.prefix(500))
-      computing = false
+      resultPolicy = selectedPolicy
     }
   }
 }
 
 private enum PersonalDictionarySavePanel {
-  static func write(_ data: Data, name: String, extension suffix: String) throws -> Bool {
+  @MainActor static func destination(name: String, extension suffix: String) -> URL? {
     let panel = NSSavePanel()
     panel.nameFieldStringValue = name
     panel.allowedContentTypes = [UTType(filenameExtension: suffix) ?? .plainText]
-    guard panel.runModal() == .OK, let url = panel.url else { return false }
-    try data.write(to: url, options: .atomic)
-    return true
+    return panel.runModal() == .OK ? panel.url : nil
   }
 }

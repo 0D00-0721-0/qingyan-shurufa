@@ -60,6 +60,23 @@ enum PersonalWordSort: String, CaseIterable {
 /// evaluation, normalizing the search query once per update and reusing the
 /// sorted index while the user types search text or interacts with selection.
 struct PersonalWordQueryState {
+  struct Request: Equatable {
+    let sourceVersion: Int
+    let query: String
+    let sort: PersonalWordSort
+  }
+
+  func results(for request: Request, words: [PersonalWord]) async throws -> Self {
+    if !request.query.isEmpty && cachedQuery != request.query {
+      try await Task.sleep(nanoseconds: 180_000_000)
+    }
+    return try await QingTypePersonalDictionary.background {
+      var next = self
+      try next.update(words: words, sourceVersion: request.sourceVersion, query: request.query, sort: request.sort)
+      return next
+    }
+  }
+
   private struct IndexedWord {
     let word: PersonalWord
     let loweredText: String
@@ -83,7 +100,7 @@ struct PersonalWordQueryState {
   }
 
   @discardableResult
-  mutating func update(words: [PersonalWord], sourceVersion: Int, query: String, sort: PersonalWordSort) -> Bool {
+  mutating func update(words: [PersonalWord], sourceVersion: Int, query: String, sort: PersonalWordSort) throws -> Bool {
     let needsSort = indexedSourceVersion != sourceVersion || indexedSort != sort
     let needsFilter = needsSort || cachedQuery != query
     guard needsFilter else { return false }
@@ -93,7 +110,8 @@ struct PersonalWordQueryState {
       if indexedSourceVersion == sourceVersion {
         entries = sortedIndex
       } else {
-        entries = words.map { word in
+        entries = try words.map { word in
+          try Task.checkCancellation()
           let canonicalText = word.text.precomposedStringWithCanonicalMapping.trimmingCharacters(in: .whitespacesAndNewlines)
           let normalizedPinyin = PersonalWord.normalizePinyin(word.pinyin)
           return IndexedWord(
@@ -104,7 +122,10 @@ struct PersonalWordQueryState {
           )
         }
       }
-      sortedIndex = entries.sorted { lhs, rhs in
+      var comparisons = 0
+      sortedIndex = try entries.sorted { lhs, rhs in
+        comparisons += 1
+        if comparisons.isMultiple(of: 256) { try Task.checkCancellation() }
         if sort == .weight && lhs.word.weight != rhs.word.weight { return lhs.word.weight > rhs.word.weight }
         let first = sort == .text ? lhs.word.text : lhs.word.pinyin
         let second = sort == .text ? rhs.word.text : rhs.word.pinyin
@@ -120,17 +141,24 @@ struct PersonalWordQueryState {
     let loweredQuery = trimmedQuery.lowercased()
     let normalizedPinyinQuery = loweredQuery.isEmpty ? "" : PersonalWord.normalizePinyin(loweredQuery)
 
+    var matches: [PersonalWord] = []
+    var byID: [UUID: PersonalWord] = [:]
+    var ids = Set<UUID>()
     if loweredQuery.isEmpty {
-      visibleWords = sortedIndex.map(\.word)
-    } else {
-      visibleWords = sortedIndex.compactMap { entry in
-        if entry.loweredText.contains(loweredQuery) { return entry.word }
-        if !normalizedPinyinQuery.isEmpty && entry.normalizedPinyin.contains(normalizedPinyinQuery) { return entry.word }
-        return nil
-      }
+      matches.reserveCapacity(sortedIndex.count)
+      byID.reserveCapacity(sortedIndex.count)
+      ids.reserveCapacity(sortedIndex.count)
     }
-    visibleIDs = Set(visibleWords.map(\.id))
-    visibleByID = Dictionary(visibleWords.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    for entry in sortedIndex {
+      try Task.checkCancellation()
+      guard loweredQuery.isEmpty || entry.loweredText.contains(loweredQuery) ||
+              (!normalizedPinyinQuery.isEmpty && entry.normalizedPinyin.contains(normalizedPinyinQuery)) else { continue }
+      matches.append(entry.word)
+      if ids.insert(entry.word.id).inserted { byID[entry.word.id] = entry.word }
+    }
+    visibleWords = matches
+    visibleIDs = ids
+    visibleByID = byID
     cachedQuery = query
     filterComputeCount += 1
     return true
@@ -238,6 +266,23 @@ struct PersonalImportMergeCache {
 }
 
 enum QingTypePersonalDictionary {
+  // A detached task keeps heavy Foundation work off the UI actor. Forward
+  // cancellation so a replaced SwiftUI task also stops its worker.
+  static func background<T: Sendable>(_ operation: @escaping @Sendable () throws -> T) async throws -> T {
+    try Task.checkCancellation()
+    let worker = Task.detached(priority: .userInitiated) {
+      try Task.checkCancellation()
+      return try operation()
+    }
+    return try await withTaskCancellationHandler {
+      let result = try await worker.value
+      try Task.checkCancellation()
+      return result
+    } onCancel: {
+      worker.cancel()
+    }
+  }
+
   static let tableName = "qingtype_personal"
   // A legal full-capacity export (100,000 max-length entries) can reach ~78 MB
   // in UTF-8 or ~106 MB in UTF-16 BOM. Keep a bounded 128 MB safety ceiling so
@@ -302,25 +347,82 @@ enum QingTypePersonalDictionary {
     }
     let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
     guard size <= maxImportBytes else { throw SettingsError.invalid("导入文件不能超过 \(maxImportMegabytes) MB。") }
-    return try autoreleasepool {
-      let data = try Data(contentsOf: url)
-      guard data.count <= maxImportBytes else { throw SettingsError.invalid("导入文件不能超过 \(maxImportMegabytes) MB。") }
-      let text: String?
-      if data.starts(with: [0xff, 0xfe]) || data.starts(with: [0xfe, 0xff]) { text = String(data: data, encoding: .utf16) }
-      else { text = String(data: data, encoding: .utf8) }
-      guard let text else { throw SettingsError.invalid("请使用 UTF-8，或带 BOM 的 UTF-16 编码保存词库。") }
-      return try preview(text: text, format: format, name: url.lastPathComponent)
+    let file = try FileHandle(forReadingFrom: url)
+    defer { try? file.close() }
+    var reader = ChunkReader(file: file)
+    return try preview(format: format, name: url.lastPathComponent) {
+      // FileHandle can autorelease each NSData until the enclosing task ends.
+      // Drain each block here, not just once after processing the whole file.
+      try autoreleasepool { try reader.next() }
+    }
+  }
+
+  // Keep at most one block and the incomplete scalar at its end. Reject
+  // malformed input instead of silently replacing bytes with U+FFFD.
+  private struct ChunkReader {
+    let file: FileHandle
+    var tail = Data()
+    var byteCount = 0
+    var encoding: String.Encoding?
+
+    mutating func next() throws -> String? {
+      let invalid = SettingsError.invalid("请使用 UTF-8，或带 BOM 的 UTF-16 编码保存词库。")
+      while true {
+        try Task.checkCancellation()
+        guard let data = try file.read(upToCount: 64 * 1024), !data.isEmpty else {
+          guard !tail.isEmpty else { return nil }
+          guard encoding == nil, let text = String(data: tail, encoding: .utf8) else { throw invalid }
+          tail.removeAll()
+          return text
+        }
+        byteCount += data.count
+        guard byteCount <= maxImportBytes else { throw SettingsError.invalid("导入文件不能超过 \(maxImportMegabytes) MB。") }
+        var block = tail
+        block.append(data)
+        if encoding == nil {
+          guard block.count >= 2 else { tail = block; continue }
+          if block.starts(with: [0xff, 0xfe]) { encoding = .utf16LittleEndian }
+          else if block.starts(with: [0xfe, 0xff]) { encoding = .utf16BigEndian }
+          else { encoding = .utf8 }
+        }
+        var end = block.count
+        if encoding == .utf8 {
+          var start = end - 1
+          while start > 0 && end - start < 4 && block[start] & 0xc0 == 0x80 { start -= 1 }
+          let lead = block[start]
+          let length = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1
+          if end - start < length { end = start }
+        } else {
+          end -= end % 2
+          if end >= 2 {
+            let highByte = block[end - (encoding == .utf16LittleEndian ? 1 : 2)]
+            if (0xd8...0xdb).contains(highByte) { end -= 2 }
+          }
+        }
+        tail = Data(block.dropFirst(end))
+        if end == 0 { continue }
+        guard let encoding, let text = String(data: block.prefix(end), encoding: encoding) else { throw invalid }
+        return text
+      }
     }
   }
 
   static func preview(text: String, format: PersonalDictionaryFormat, name: String = "导入文件") throws -> PersonalImportPreview {
     guard text.utf8.count <= maxImportBytes else { throw SettingsError.invalid("导入文件不能超过 \(maxImportMegabytes) MB。") }
+    var pending: String? = text
+    return try preview(format: format, name: name) {
+      defer { pending = nil }
+      return pending
+    }
+  }
+
+  private static func preview(format: PersonalDictionaryFormat, name: String,
+                              next: () throws -> String?) throws -> PersonalImportPreview {
     var rows: [PersonalImportRow] = [], ignored = 0
     var columns = ["text", "pinyin", "weight"]
     var examinedHeader = false
     let aliases = ["word": "text", "text": "text", "词语": "text", "词条": "text", "pinyin": "pinyin", "code": "pinyin", "拼音": "pinyin", "编码": "pinyin", "weight": "weight", "frequency": "weight", "词频": "weight"]
-    let startIndex = text.hasPrefix("\u{feff}") ? text.index(after: text.startIndex) : text.startIndex
-    try parse(text: text[startIndex...], delimiter: format.delimiter) { record in
+    try parse(next: next, delimiter: format.delimiter) { record in
       if record.error == nil && (record.fields.allSatisfy { $0.trimmingCharacters(in: .whitespaces).isEmpty } || record.fields.first?.trimmingCharacters(in: .whitespaces).hasPrefix("#") == true) {
         ignored += 1
         guard ignored <= maxIgnoredLines else { throw SettingsError.invalid("导入文件包含过多空行或注释行。") }
@@ -355,13 +457,23 @@ enum QingTypePersonalDictionary {
   }
 
   static func merge(_ preview: PersonalImportPreview, into existing: [PersonalWord], policy: PersonalImportPolicy) -> PersonalImportResult {
+    merge(preview, into: existing, policy: policy, checkCancellation: {})
+  }
+
+  static func merge(_ preview: PersonalImportPreview, into existing: [PersonalWord], policy: PersonalImportPolicy,
+                    checkCancellation: () throws -> Void) rethrows -> PersonalImportResult {
+    try checkCancellation()
     var words = existing
     var indices = Dictionary<String, Int>(minimumCapacity: words.count)
-    for (index, word) in words.enumerated() { indices[word.key] = index }
+    for (index, word) in words.enumerated() {
+      if index.isMultiple(of: 128) { try checkCancellation() }
+      indices[word.key] = index
+    }
     var decisions: [PersonalImportDecision] = []
     decisions.reserveCapacity(preview.rows.count)
     var added = 0, updated = 0, skipped = 0, failed = 0
-    for row in preview.rows {
+    for (offset, row) in preview.rows.enumerated() {
+      if offset.isMultiple(of: 128) { try checkCancellation() }
       guard var value = row.word else {
         failed += 1
         decisions.append(.init(id: row.id, line: row.line, action: .failed, reason: row.error ?? "无法读取词条。"))
@@ -423,42 +535,54 @@ enum QingTypePersonalDictionary {
 
   private struct Record { var line: Int; var fields: [String]; var error: String? }
   private enum ParseState { case start, unquoted, quoted, closed }
-  private static func parse(text: Substring, delimiter: Character, onRecord: (Record) throws -> Void) throws {
+  private static func parse(next: () throws -> String?, delimiter: Character,
+                            onRecord: (Record) throws -> Void) throws {
     var fields: [String] = [], field = "", error: String?
     var state = ParseState.start, line = 1, startLine = 1
-    var index = text.startIndex
+    var first = true, previousCR = false, recordBytes = 0
     func finish() throws {
       fields.append(field)
-      try onRecord(Record(line: startLine, fields: fields, error: error))
-      fields = []; field = ""; error = nil; state = .start
+      try autoreleasepool { try onRecord(Record(line: startLine, fields: fields, error: error)) }
+      fields = []; field = ""; error = nil; state = .start; recordBytes = 0
     }
-    while index < text.endIndex {
-      let char = text[index]
-      let next = text.index(after: index)
-      if char == "\n" || char == "\r" || char == "\r\n" {
-        if state == .quoted { field += "\n" }
-        else { try finish() }
-        line += 1
-        if state != .quoted { startLine = line }
-        if char == "\r", next < text.endIndex, text[next] == "\n" { index = text.index(after: next) }
-        else { index = next }
-        continue
+    let separator = delimiter.unicodeScalars.first!
+    while let chunk = try next() {
+      for char in chunk.unicodeScalars {
+        if first {
+          first = false
+          if char == "\u{feff}" { continue }
+        }
+        let skipLF = previousCR && char == "\n"
+        previousCR = char == "\r"
+        if skipLF { continue }
+        if char == "\n" || char == "\r" {
+          if state == .quoted { field += "\n"; recordBytes += 1 }
+          else { try finish() }
+          line += 1
+          if state != .quoted { startLine = line }
+        } else {
+          recordBytes += char.utf8.count
+          if state == .quoted {
+            if char == "\"" { state = .closed } else { field.unicodeScalars.append(char) }
+          } else if char == separator {
+            if fields.count < 3 { fields.append(field) }
+            else { error = "词条列数过多。" }
+            field = ""; state = .start
+          } else if state == .closed {
+            if char == "\"" { field.append("\""); state = .quoted }
+            else if char != " " { error = "引号结束后只能接分隔符或换行。"; field.unicodeScalars.append(char) }
+          } else if char == "\"", state == .start {
+            state = .quoted
+          } else {
+            if char == "\"" { error = "字段中的引号需要用双引号转义。" }
+            field.unicodeScalars.append(char); state = .unquoted
+          }
+        }
+        // A malformed, unterminated CSV field must not accumulate the whole file.
+        guard recordBytes <= 1024 * 1024 else {
+          throw SettingsError.invalid("第 \(startLine) 行记录超过 1 MB，请检查引号或换行。")
+        }
       }
-      if state == .quoted {
-        if char == "\"" { state = .closed } else { field.append(char) }
-      } else if state == .closed {
-        if char == "\"" { field.append(char); state = .quoted }
-        else if char == delimiter { fields.append(field); field = ""; state = .start }
-        else if char != " " { error = "引号结束后只能接分隔符或换行。"; field.append(char) }
-      } else if char == delimiter {
-        fields.append(field); field = ""; state = .start
-      } else if char == "\"", state == .start {
-        state = .quoted
-      } else {
-        if char == "\"" { error = "字段中的引号需要用双引号转义。" }
-        field.append(char); state = .unquoted
-      }
-      index = next
     }
     if state == .quoted { error = "引号未闭合。" }
     if !fields.isEmpty || !field.isEmpty || state != .start || error != nil { try finish() }
