@@ -29,8 +29,8 @@ final class QingTypeInputController: IMKInputController {
   private var chordDuration: TimeInterval = 0
   private var currentApp: String = ""
   private var candidatePresenter: QingTypeCandidatePresenter?
-  private var currentCandidates: [QingTypeCandidate] = []
-  private var currentSettings = QingTypeSettings()
+  private var currentCandidateStart = 0
+  private var currentSettings = QingTypeInputSettings()
 
 
   // swiftlint:disable:next cyclomatic_complexity
@@ -198,7 +198,7 @@ final class QingTypeInputController: IMKInputController {
     if keyboardLayout != "" {
       client?.overrideKeyboard(withKeyboardNamed: keyboardLayout)
     }
-    currentSettings = (try? QingTypeSettings.load()) ?? QingTypeSettings()
+    currentSettings = NSApp.squirrelAppDelegate.currentInputSettings()
     preedit = ""
   }
 
@@ -219,7 +219,7 @@ final class QingTypeInputController: IMKInputController {
 
   override func hidePalettes() {
     candidatePresenter?.hide()
-    currentCandidates = []
+    currentCandidateStart = 0
     NSApp.squirrelAppDelegate.panel?.hide()
     super.hidePalettes()
   }
@@ -459,7 +459,7 @@ private extension QingTypeInputController {
         schemaId = String(cString: schema_id)
         NSApp.squirrelAppDelegate.loadSettings(for: schemaId)
         // inline preedit
-        currentSettings = (try? QingTypeSettings.load()) ?? QingTypeSettings()
+        currentSettings = NSApp.squirrelAppDelegate.currentInputSettings()
         if let panel = NSApp.squirrelAppDelegate.panel {
           inlinePreedit = (panel.inlinePreedit && !rimeAPI.get_option(session, "no_inline")) || rimeAPI.get_option(session, "inline")
           if currentSettings.useSystemCandidates { inlinePreedit = true }
@@ -620,15 +620,48 @@ private extension QingTypeInputController {
           guard let self else { return }
           if self.rimeAPI.select_candidate(self.session, index) { self.rimeUpdate() }
         }
+        presenter.onLoadExpandedCandidates = { [weak self] in
+          guard let self, self.session != 0 else { return [] }
+          return QingTypeCandidateSource.read(
+            api: self.rimeAPI,
+            session: self.session,
+            startingAt: self.currentCandidateStart,
+            limit: QingTypeCandidateSource.expandedLimit
+          )
+        }
         candidatePresenter = presenter
       }
       let start = page * pageSize
-      currentCandidates = QingTypeCandidateSource.read(api: rimeAPI, session: session, startingAt: start)
-      if currentCandidates.isEmpty {
-        currentCandidates = candidates.enumerated().map { QingTypeCandidate(index: start + $0.offset, text: $0.element) }
+      currentCandidateStart = start
+      if candidatePresenter?.isExpanded == true {
+        var expandedCandidates = QingTypeCandidateSource.read(
+          api: rimeAPI,
+          session: session,
+          startingAt: start,
+          limit: QingTypeCandidateSource.expandedLimit
+        )
+        if expandedCandidates.isEmpty {
+          expandedCandidates = candidates.enumerated().map {
+            QingTypeCandidate(index: start + $0.offset, text: $0.element)
+          }
+        }
+        candidatePresenter?.update(candidates: expandedCandidates, highlighted: start + highlighted,
+                                   hasMore: false, settings: currentSettings.candidateSettings,
+                                   caretRect: inputPos, composition: self.preedit)
+      } else {
+        let batch = QingTypeCandidateSource.collapsedBatch(
+          api: rimeAPI,
+          session: session,
+          pageCandidates: candidates,
+          startingAt: start,
+          highlightedOffset: highlighted,
+          pageSize: currentSettings.pageSize,
+          lastPage: lastPage
+        )
+        candidatePresenter?.update(candidates: batch.candidates, highlighted: start + highlighted,
+                                   hasMore: batch.hasMore, settings: currentSettings.candidateSettings,
+                                   caretRect: inputPos, composition: self.preedit)
       }
-      candidatePresenter?.update(candidates: currentCandidates, highlighted: start + highlighted,
-                               settings: currentSettings, caretRect: inputPos, composition: self.preedit)
       return
     }
     candidatePresenter?.hide()

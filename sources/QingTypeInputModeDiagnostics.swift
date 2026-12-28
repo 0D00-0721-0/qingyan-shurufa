@@ -111,7 +111,7 @@ enum QingTypeInputModeDiagnostics {
       for key in "ni".utf8 { _ = api.process_key(session, Int32(key), 0) }
       let candidates = QingTypeCandidateSource.read(api: api, session: session, startingAt: 0)
       guard candidates.count > settings.pageSize + 2 else { throw SettingsError.invalid("Missing punctuation test candidates") }
-      presenter.update(candidates: candidates, highlighted: 0, settings: settings,
+      presenter.update(candidates: candidates, highlighted: 0, settings: QingTypeCandidateSettings(settings),
                        caretRect: NSRect(x: 300, y: 500, width: 1, height: 24), composition: "ni")
       return candidates
     }
@@ -197,7 +197,7 @@ enum QingTypeInputModeDiagnostics {
     let next = QingTypeCandidateSource.read(api: api, session: session, startingAt: 0)
     guard next.count >= 4, next[0].text != next[3].text else { throw SettingsError.invalid("Missing new composition candidates") }
     presenter.onSelect = { _ = api.select_candidate(session, $0) }
-    presenter.update(candidates: next, highlighted: 0, settings: settings, caretRect: .zero, composition: "hao")
+    presenter.update(candidates: next, highlighted: 0, settings: QingTypeCandidateSettings(settings), caretRect: .zero, composition: "hao")
     if !presenter.handleKey(code: 49, text: " ") {
       _ = api.process_key(session, Int32(XK_space), 0)
     }

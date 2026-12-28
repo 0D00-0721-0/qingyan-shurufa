@@ -17,6 +17,7 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
   private var modelFallbackWorkspace: URL?
   private var rimeInitialized = false
   private var launchMarker: (url: URL, record: Data)?
+  private let inputSettingsCache = QingTypeInputSettingsCache()
 
   func applicationWillFinishLaunching(_ notification: Notification) {
     panel = SquirrelPanel(position: .zero)
@@ -141,6 +142,8 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
   }
 
   func loadSettings() {
+    inputSettingsCache.invalidate()
+    _ = currentInputSettings()
     config = SquirrelConfig()
     if !config!.openBaseConfig() {
       return
@@ -151,6 +154,10 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
       panel.load(config: config, forDarkMode: false)
       panel.load(config: config, forDarkMode: true)
     }
+  }
+
+  func currentInputSettings() -> QingTypeInputSettings {
+    (try? inputSettingsCache.load()) ?? QingTypeInputSettings()
   }
 
   func loadSettings(for schemaID: String) {

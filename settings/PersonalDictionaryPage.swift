@@ -2,33 +2,51 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+@MainActor
+private final class PersonalDictionaryListStore: ObservableObject {
+  private var queryState = PersonalWordQueryState()
+
+  var visibleWords: [PersonalWord] { queryState.visibleWords }
+  var visibleIDs: Set<UUID> { queryState.visibleIDs }
+  var visibleByID: [UUID: PersonalWord] { queryState.visibleByID }
+
+  init(model: SettingsModel) {
+    queryState.update(
+      words: model.settings.personalWords,
+      sourceVersion: model.personalWordsRevision,
+      query: "",
+      sort: .pinyin
+    )
+  }
+
+  @discardableResult
+  func refresh(words: [PersonalWord], sourceVersion: Int, query: String, sort: PersonalWordSort) -> Bool {
+    guard queryState.needsUpdate(sourceVersion: sourceVersion, query: query, sort: sort) else { return false }
+    objectWillChange.send()
+    return queryState.update(words: words, sourceVersion: sourceVersion, query: query, sort: sort)
+  }
+}
+
 struct PersonalDictionaryPage: View {
   @ObservedObject var model: SettingsModel
   @State private var query = ""
-  @State private var sort = WordSort.pinyin
+  @State private var sort = PersonalWordSort.pinyin
   @State private var selection = Set<UUID>()
   @State private var editor: PersonalWord?
   @State private var preview: PersonalImportPreview?
-  private enum WordSort: String, CaseIterable { case pinyin = "拼音", text = "词语", weight = "词频从高到低" }
+  @StateObject private var listStore: PersonalDictionaryListStore
 
-  private var visibleWords: [PersonalWord] {
-    let query = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    return model.settings.personalWords.filter {
-      query.isEmpty || $0.text.lowercased().contains(query) || $0.pinyin.contains(PersonalWord.normalizePinyin(query))
-    }.sorted {
-      if sort == .weight && $0.weight != $1.weight { return $0.weight > $1.weight }
-      let first = sort == .text ? $0.text : $0.pinyin
-      let second = sort == .text ? $1.text : $1.pinyin
-      if first != second { return first.localizedStandardCompare(second) == .orderedAscending }
-      return $0.key < $1.key
-    }
+  init(model: SettingsModel) {
+    self.model = model
+    _listStore = StateObject(wrappedValue: PersonalDictionaryListStore(model: model))
   }
+
   private var selectedWord: PersonalWord? {
-    selection.count == 1 ? model.settings.personalWords.first(where: { selection.contains($0.id) }) : nil
+    selection.count == 1 ? selection.first.flatMap { listStore.visibleByID[$0] } : nil
   }
 
   var body: some View {
-    let words = visibleWords
+    let words = listStore.visibleWords
     VStack(alignment: .leading, spacing: 14) {
       if model.settings.personalWords.isEmpty {
         SettingsEmptyState(item: .personal, title: "添加第一条个人词语", note: "手动填写词语、拼音和词频，或从 CSV、TSV、TXT 文件导入。") {
@@ -40,7 +58,7 @@ struct PersonalDictionaryPage: View {
           Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
           TextField("搜索词语或拼音", text: $query).textFieldStyle(.roundedBorder).accessibilityLabel("搜索个人词条")
           Picker("排序", selection: $sort) {
-            ForEach(WordSort.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            ForEach(PersonalWordSort.allCases, id: \.self) { Text($0.rawValue).tag($0) }
           }.frame(width: 165)
         }
         HStack(spacing: 12) {
@@ -86,10 +104,10 @@ struct PersonalDictionaryPage: View {
         .font(.caption).foregroundStyle(.secondary)
     }
     .disabled(model.busy || model.loadFailed)
-    .onChange(of: words.map(\.id)) { _, ids in
-      selection.formIntersection(Set(ids))
-      if model.settings.personalWords.isEmpty { query = "" }
-    }
+    .onAppear(perform: refreshVisibleWords)
+    .onChange(of: query) { _, _ in refreshVisibleWords() }
+    .onChange(of: sort) { _, _ in refreshVisibleWords() }
+    .onChange(of: model.personalWordsRevision) { _, _ in refreshVisibleWords() }
     .sheet(item: $editor) { value in
       PersonalWordEditor(word: value) { word in
         model.settings.personalWords = try QingTypePersonalDictionary.upsert(word, in: model.settings.personalWords)
@@ -103,6 +121,21 @@ struct PersonalDictionaryPage: View {
         model.message = "\(result.summary)。点击“保存并应用”后生效。"
         preview = nil
       }
+    }
+  }
+
+  private func refreshVisibleWords() {
+    let changed = listStore.refresh(
+      words: model.settings.personalWords,
+      sourceVersion: model.personalWordsRevision,
+      query: query,
+      sort: sort
+    )
+    if changed {
+      selection.formIntersection(listStore.visibleIDs)
+    }
+    if model.settings.personalWords.isEmpty && !query.isEmpty {
+      query = ""
     }
   }
 
@@ -187,41 +220,84 @@ private struct PersonalImportSheet: View {
   let onImport: (PersonalImportResult) -> Void
   @Environment(\.dismiss) private var dismiss
   @State private var policy = PersonalImportPolicy.keepExisting
+  @State private var mergeCache: PersonalImportMergeCache
+  @State private var currentResult: PersonalImportResult?
+  @State private var previewDecisions: [PersonalImportDecision] = []
+  @State private var computing = false
   @State private var exportError: String?
 
+  init(preview: PersonalImportPreview, existing: [PersonalWord], onImport: @escaping (PersonalImportResult) -> Void) {
+    self.preview = preview
+    self.existing = existing
+    self.onImport = onImport
+    _mergeCache = State(initialValue: PersonalImportMergeCache(preview: preview, existing: existing))
+  }
+
   var body: some View {
-    let result = QingTypePersonalDictionary.merge(preview, into: existing, policy: policy)
     VStack(alignment: .leading, spacing: 14) {
       Text("导入预检查").font(.title2.bold())
       Text(preview.name).font(.callout).foregroundStyle(.secondary)
       Picker("相同词语与拼音", selection: $policy) {
         ForEach(PersonalImportPolicy.allCases) { Text($0.title).tag($0) }
       }.pickerStyle(.segmented)
-      Text(result.summary).font(.headline)
-      List(Array(result.decisions.prefix(500))) { item in
-        HStack(alignment: .top, spacing: 12) {
-          Text("第 \(item.line) 行").monospacedDigit().frame(width: 75, alignment: .leading)
-          Text(item.action.rawValue).foregroundStyle(item.action == .failed ? Color.red : Color.secondary).frame(width: 35)
-          VStack(alignment: .leading, spacing: 3) {
-            if let word = item.word { Text("\(word.text) · \(word.pinyin) · \(word.weight)") }
-            if !item.reason.isEmpty { Text(item.reason).font(.caption).foregroundStyle(.secondary) }
-          }
-        }.font(.callout)
-      }.frame(height: 300)
+      if let result = currentResult, !computing {
+        Text(result.summary).font(.headline)
+        List(previewDecisions) { item in
+          HStack(alignment: .top, spacing: 12) {
+            Text("第 \(item.line) 行").monospacedDigit().frame(width: 75, alignment: .leading)
+            Text(item.action.rawValue).foregroundStyle(item.action == .failed ? Color.red : Color.secondary).frame(width: 35)
+            VStack(alignment: .leading, spacing: 3) {
+              if let word = item.word { Text("\(word.text) · \(word.pinyin) · \(word.weight)") }
+              if !item.reason.isEmpty { Text(item.reason).font(.caption).foregroundStyle(.secondary) }
+            }
+          }.font(.callout)
+        }.frame(height: 300)
+      } else {
+        Text("正在计算合并结果…").font(.headline).foregroundStyle(.secondary)
+        VStack {
+          ProgressView("正在计算合并预览…")
+        }
+        .frame(maxWidth: .infinity, minHeight: 300, maxHeight: 300)
+      }
       Text("只导入检查通过的记录。预览显示前 500 条，统计与检查报告覆盖全部记录；已忽略 \(preview.ignoredLines) 个空行或注释行。")
         .font(.caption).foregroundStyle(.secondary)
       if let exportError { Text(exportError).font(.caption).foregroundStyle(.red) }
       HStack {
         Button("导出检查报告…") {
+          guard let result = currentResult, !computing else { return }
           do {
             _ = try PersonalDictionarySavePanel.write(QingTypePersonalDictionary.inspectionReport(result), name: "词库导入检查.csv", extension: "csv")
           } catch { exportError = error.localizedDescription }
-        }
+        }.disabled(currentResult == nil || computing)
         Spacer()
         Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-        Button("导入到编辑区") { onImport(result) }.keyboardShortcut(.defaultAction).disabled(result.changedCount == 0)
+        Button("导入到编辑区") {
+          guard let result = currentResult, !computing else { return }
+          onImport(result)
+        }.keyboardShortcut(.defaultAction).disabled(computing || (currentResult?.changedCount ?? 0) == 0)
       }
-    }.padding(24).frame(width: 650)
+    }
+    .padding(24).frame(width: 650)
+    .task(id: policy) {
+      if let cached = mergeCache.cachedResult(for: policy) {
+        currentResult = cached
+        previewDecisions = Array(cached.decisions.prefix(500))
+        computing = false
+        return
+      }
+      computing = true
+      let preview = self.preview
+      let existing = self.existing
+      let selectedPolicy = self.policy
+      let computed = await Task.detached(priority: .userInitiated) {
+        QingTypePersonalDictionary.merge(preview, into: existing, policy: selectedPolicy)
+      }.value
+      guard !Task.isCancelled else { return }
+      mergeCache.store(computed, for: selectedPolicy)
+      currentResult = computed
+      previewDecisions = Array(computed.decisions.prefix(500))
+      computing = false
+    }
   }
 }
 

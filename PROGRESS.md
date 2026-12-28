@@ -1,6 +1,14 @@
 # 当前进度
 
-更新时间：2026-12-25（Asia/Shanghai）。目标/边界见 AGENTS.md，验收标准见 ROADMAP.md。
+更新时间：2026-12-28（Asia/Shanghai）。目标/边界见 AGENTS.md，验收标准见 ROADMAP.md。
+
+## 8 项性能、内存与词库边界修复（2026-12-28，本地）
+
+- **运行时配置加载与持有范围（01 / 07）**：在 `shared/QingTypeSettings.swift` 新增轻量级 `QingTypeInputSettings`、`QingTypeCandidateSettings` 及基于文件元数据（`dev/ino/size/mtime`）与目录符号链接检查的 `QingTypeInputSettingsCache`，仅解码 `layout`、`fontSize`、`pageSize`、`useSystemCandidates`，不再在切换应用（`activateServer`）或输入方案变化时重复读取完整 `settings.json` 或逐条规范化 `personalWords`。`QingTypeInputController` 与 `QingTypeCandidatePresenter` 改为仅持有上述轻量设置，不再驻留个人词库、短语、词库资源和模型元数据。
+- **候选按需读取与文字宽度复用（02 / 03）**：`QingTypeCandidateSource.collapsedBatch` 在折叠态直接复用 Rime 当前菜单页（或仅在菜单页小于目标页数时多读 1 条判断溢出），仅在显式展开或已展开刷新时通过 `onLoadExpandedCandidates` 按需读取最多 64 条候选；展开/收起过渡与未变更刷新保留原有动画、首行控件复用与选中状态。`QingTypeExpandedCandidates` 改为仅计算当前模式所需布局、`CollapsedCandidateLayout` 按需惰性测量并增加按字号缓存的文字宽度表（隐藏时清空），避免折叠/展开/竖排与重排时重复测量。
+- **个人词库满容量重导与 UI 计算缓存（04 / 05 / 06）**：`QingTypePersonalDictionary` 改为流式解析，表头与注释/空行不再计入 `100000` 词条上限，导入体积上限提升至 `128 MB` 以覆盖合法满容量导出（含超 10 MB UTF-8 及 UTF-16 文件），并将拼音校验改为等价 UTF-8 字节检查以减少大词库导入导出开销。新增 `PersonalWordQueryState` 与 `PersonalImportMergeCache`（并将 `PersonalImportResult` 统计改为 O(1)），`PersonalDictionaryPage` 通过 `@StateObject` 与 `SettingsModel.personalWordsRevision` 缓存排序和过滤结果并单次规范化搜索词，`PersonalImportSheet` 将合并计算移出 `body` 改为 `.task(id: policy)` 后台计算并按冲突策略缓存。同步修正 `README.md`、`CONTRIBUTING.md` 中的克隆目录名（`cd qingyan-shurufa`）及 `docs/PERSONAL_DICTIONARY.md` 导入限制说明。
+- **自动化验证**：本机 `./scripts/build-dev.sh` 及带 `build/rime-ice-fixture` 的完整 `./scripts/test.sh` 全部通过（857 项 PASS、0 FAIL/SKIP），包含新增回归检查：`tests/SettingsSafetyTests.swift`（50 项）、`tests/PersonalDictionaryTests.swift`（56 项，含 100,000 条且超过 10 MB 的导出/重导闭环、超限拒绝与排序/合并缓存检查）、`sources/QingTypeDiagnostics.swift`（88 项候选检查与实时引擎 `collapsedBatch` 检查）。
+- **未完成验收**：尚未执行本机替换安装（`./scripts/install-dev.sh`）、真机跨应用切换/实体键盘候选展开收起与大词库设置窗口人工交互验收，也未在 macOS 26 实机或其他系统版本验证。
 
 ## 0.6.7 预览版发布与最低目标升级至 macOS 26.0（2026-12-25）
 

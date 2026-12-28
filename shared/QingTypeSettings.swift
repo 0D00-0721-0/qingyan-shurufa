@@ -1,5 +1,168 @@
+import Darwin
 import Foundation
 import Yams
+
+/// Minimal candidate appearance settings held by the candidate presenter.
+struct QingTypeCandidateSettings: Equatable {
+  var layout = "linear"
+  var fontSize = 16
+  var pageSize = 5
+
+  var isVertical: Bool { layout != "linear" }
+
+  init(layout: String = "linear", fontSize: Int = 16, pageSize: Int = 5) {
+    self.layout = layout
+    self.fontSize = fontSize
+    self.pageSize = pageSize
+  }
+
+  init(_ settings: QingTypeSettings) {
+    self.layout = settings.layout
+    self.fontSize = settings.fontSize
+    self.pageSize = settings.pageSize
+  }
+}
+
+/// Minimal runtime settings needed by the input controller. Decodes only UI
+/// fields from settings.json without decoding or normalizing personalWords,
+/// phrases, dictionaries, models, or component metadata.
+struct QingTypeInputSettings: Codable, Equatable {
+  var layout = "linear"
+  var fontSize = 16
+  var pageSize = 5
+  var useSystemCandidates = true
+
+  var candidateSettings: QingTypeCandidateSettings {
+    QingTypeCandidateSettings(layout: layout, fontSize: fontSize, pageSize: pageSize)
+  }
+
+  init(layout: String = "linear", fontSize: Int = 16, pageSize: Int = 5, useSystemCandidates: Bool = true) {
+    self.layout = layout
+    self.fontSize = fontSize
+    self.pageSize = pageSize
+    self.useSystemCandidates = useSystemCandidates
+  }
+
+  init(_ settings: QingTypeSettings) {
+    self.layout = settings.layout
+    self.fontSize = settings.fontSize
+    self.pageSize = settings.pageSize
+    self.useSystemCandidates = settings.useSystemCandidates
+  }
+
+  enum CodingKeys: String, CodingKey {
+    case layout, fontSize, pageSize, useSystemCandidates
+  }
+
+  init(from decoder: Decoder) throws {
+    self.init()
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    layout = try values.decodeIfPresent(String.self, forKey: .layout) ?? layout
+    fontSize = try values.decodeIfPresent(Int.self, forKey: .fontSize) ?? fontSize
+    pageSize = try values.decodeIfPresent(Int.self, forKey: .pageSize) ?? pageSize
+    useSystemCandidates = try values.decodeIfPresent(Bool.self, forKey: .useSystemCandidates) ?? useSystemCandidates
+  }
+
+  static func load(from directory: URL = QingTypePaths.userDirectory) throws -> Self {
+    try QingTypePaths.checkDirectory(directory)
+    let url = directory.appendingPathComponent("settings.json")
+    guard FileManager.default.fileExists(atPath: url.path) else { return Self() }
+    return try autoreleasepool {
+      let data = try Data(contentsOf: url)
+      return try JSONDecoder().decode(Self.self, from: data)
+    }
+  }
+}
+
+/// Caches lightweight runtime settings across app switches and schema changes,
+/// re-decoding settings.json only when its file metadata changes or the cache
+/// is explicitly invalidated on reload.
+final class QingTypeInputSettingsCache {
+  private struct FileStamp: Equatable {
+    var dev: dev_t
+    var ino: ino_t
+    var size: off_t
+    var mtimeSec: Int
+    var mtimeNsec: Int
+  }
+
+  private enum CacheState: Equatable {
+    case missing
+    case present(FileStamp)
+  }
+
+  private let directory: URL
+  private let lock = NSLock()
+  private var state: CacheState?
+  private var cached = QingTypeInputSettings()
+  private(set) var loadCount = 0
+
+  init(directory: URL = QingTypePaths.userDirectory) {
+    self.directory = directory
+  }
+
+  func invalidate() {
+    lock.lock()
+    state = nil
+    lock.unlock()
+  }
+
+  func load() throws -> QingTypeInputSettings {
+    try QingTypePaths.checkDirectory(directory)
+    let url = directory.appendingPathComponent("settings.json")
+    let currentState = try Self.fileState(at: url)
+    lock.lock()
+    if let state, state == currentState {
+      let value = cached
+      lock.unlock()
+      return value
+    }
+    lock.unlock()
+
+    let loaded: QingTypeInputSettings
+    switch currentState {
+    case .missing:
+      loaded = QingTypeInputSettings()
+    case .present:
+      loaded = try autoreleasepool {
+        let data = try Data(contentsOf: url)
+        return try JSONDecoder().decode(QingTypeInputSettings.self, from: data)
+      }
+    }
+
+    let postState = try? Self.fileState(at: url)
+    lock.lock()
+    if postState == currentState {
+      state = currentState
+      cached = loaded
+    } else {
+      state = nil
+    }
+    if case .present = currentState {
+      loadCount += 1
+    }
+    lock.unlock()
+    return loaded
+  }
+
+  private static func fileState(at url: URL) throws -> CacheState {
+    var info = stat()
+    if stat(url.path, &info) == 0 {
+      return .present(FileStamp(
+        dev: info.st_dev,
+        ino: info.st_ino,
+        size: info.st_size,
+        mtimeSec: info.st_mtimespec.tv_sec,
+        mtimeNsec: info.st_mtimespec.tv_nsec
+      ))
+    }
+    let code = errno
+    if code == ENOENT || code == ENOTDIR {
+      return .missing
+    }
+    throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+  }
+}
 
 enum QingTypePaths {
   static let userDirectory = FileManager.default.homeDirectoryForCurrentUser

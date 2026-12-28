@@ -75,7 +75,70 @@ struct SettingsSafetyTests {
                "previous configuration can be recovered from backup")
     try Data("broken JSON".utf8).write(to: root.appendingPathComponent("settings.json"))
     try rejects { _ = try QingTypeSettings.load(from: root) }
+    try rejects { _ = try QingTypeInputSettings.load(from: root) }
     try expect(QingTypePaths.userDirectory.lastPathComponent == "QingType", "dedicated user directory")
+
+    // Runtime settings cache & lightweight decoding (avoids reloading full
+    // settings.json or normalizing personalWords on app switch / schema change).
+    let runtimeDir = root.appendingPathComponent("runtime-cache")
+    try FileManager.default.createDirectory(at: runtimeDir, withIntermediateDirectories: true)
+    let cache = QingTypeInputSettingsCache(directory: runtimeDir)
+    let missingDefaults = try cache.load()
+    try expect(missingDefaults == QingTypeInputSettings() && cache.loadCount == 0,
+               "missing settings.json returns lightweight defaults without decoding")
+    try expect((try cache.load()) == missingDefaults && cache.loadCount == 0,
+               "repeated loads while settings.json is absent stay cached")
+
+    var large = QingTypeSettings()
+    large.layout = "stacked"
+    large.fontSize = 20
+    large.pageSize = 7
+    large.useSystemCandidates = false
+    large.personalWords = (0..<2_000).map {
+      PersonalWord(text: "词条\($0)", pinyin: "ci tiao", weight: 1000 + $0)
+    }
+    try large.save(to: runtimeDir)
+    let firstLoaded = try cache.load()
+    try expect(firstLoaded == QingTypeInputSettings(large) && cache.loadCount == 1,
+               "first cached load decodes runtime UI fields accurately")
+    for _ in 0..<25 {
+      let again = try cache.load()
+      try expect(again == firstLoaded, "cached runtime settings remain consistent across repeated app switches")
+    }
+    try expect(cache.loadCount == 1, "repeated runtime loads reuse cache without re-reading settings.json")
+
+    large.fontSize = 18
+    large.layout = "linear"
+    large.useSystemCandidates = true
+    try large.save(to: runtimeDir)
+    let refreshed = try cache.load()
+    try expect(refreshed == QingTypeInputSettings(large) && cache.loadCount == 2,
+               "atomic settings.json update refreshes cached runtime settings once")
+    try expect((try cache.load()) == refreshed && cache.loadCount == 2,
+               "post-refresh loads hit cache again")
+    cache.invalidate()
+    try expect((try cache.load()) == refreshed && cache.loadCount == 3,
+               "explicit invalidation forces a reload")
+
+    // Verify lightweight decoder ignores personalWords without normalizing them.
+    let unnormalizedPersonal = Data("""
+    {"fontSize":19,"pageSize":6,"layout":"stacked","useSystemCandidates":true,"personalWords":[{"text":"#unnormalized","pinyin":"BAD123","weight":-5}]}
+    """.utf8)
+    try unnormalizedPersonal.write(to: runtimeDir.appendingPathComponent("settings.json"), options: .atomic)
+    let lightweight = try cache.load()
+    try expect(lightweight == QingTypeInputSettings(layout: "stacked", fontSize: 19, pageSize: 6, useSystemCandidates: true),
+               "lightweight runtime decode skips personalWords normalization")
+
+    try FileManager.default.removeItem(at: runtimeDir.appendingPathComponent("settings.json"))
+    try expect((try cache.load()) == QingTypeInputSettings(),
+               "removing settings.json resets cached runtime settings to defaults")
+
+    let symlinkDir = root.appendingPathComponent("runtime-symlink")
+    try FileManager.default.createSymbolicLink(at: symlinkDir, withDestinationURL: runtimeDir)
+    let symlinkCache = QingTypeInputSettingsCache(directory: symlinkDir)
+    try rejects { _ = try QingTypeInputSettings.load(from: symlinkDir) }
+    try rejects { _ = try symlinkCache.load() }
+
     print("PASS: \(checks) settings safety checks")
   }
 }

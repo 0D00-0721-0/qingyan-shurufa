@@ -35,7 +35,7 @@ enum QingTypeDiagnostics {
     expect(!legacyPanel.isVisible, "legacy panel rejects an invalid marked-text range")
     legacyPanel.hide()
 
-    var settings = QingTypeSettings()
+    var settings = QingTypeCandidateSettings()
     settings.pageSize = 7
     let values = (100..<164).map { QingTypeCandidate(index: $0, text: "词条") }
     let presenter = QingTypeCandidatePresenter(showsWindow: false)
@@ -438,6 +438,106 @@ enum QingTypeDiagnostics {
     expect(!animatedWindow.isTransitioning && animatedWindow.frame == initiallyUpper,
            "Reduce Motion preserves the upper placement while collapsing without animation")
     animated.hide()
+
+    // On-demand expanded candidate loading (collapsed stays lightweight, expands smoothly on request).
+    let distinct64 = (0..<64).map { QingTypeCandidate(index: 2000 + $0, text: "词项\($0)") }
+    var expandLoadCalls = 0
+    let lazyPresenter = QingTypeCandidatePresenter(showsWindow: false)
+    var lazyPicked: Int?
+    lazyPresenter.onSelect = { lazyPicked = $0 }
+    lazyPresenter.onLoadExpandedCandidates = {
+      expandLoadCalls += 1
+      return distinct64
+    }
+    let collapsedPage = Array(distinct64.prefix(7))
+    lazyPresenter.update(candidates: collapsedPage, highlighted: 2000, hasMore: true,
+                         settings: settings, caretRect: caret, composition: "cixiang")
+    expect(expandLoadCalls == 0 && !lazyPresenter.isExpanded && lazyPresenter.window.hasMoreCandidates &&
+           lazyPresenter.window.toggleFrame != .zero,
+           "collapsed update with hasMore shows disclosure chevron without pre-fetching 64 candidates")
+    let collapsedMeasurements = lazyPresenter.window.textMeasurementCount
+    expect(collapsedMeasurements <= 8,
+           "collapsed horizontal layout measures only the visible row instead of 64 candidates",
+           detail: "measured=\(collapsedMeasurements)")
+    lazyPresenter.update(candidates: collapsedPage, highlighted: 2000, hasMore: true,
+                         settings: settings, caretRect: NSRect(x: 320, y: 500, width: 1, height: 24),
+                         composition: "cixiang")
+    expect(lazyPresenter.window.textMeasurementCount == collapsedMeasurements,
+           "repositioning the collapsed window reuses cached candidate text widths")
+    lazyPresenter.expand()
+    expect(expandLoadCalls == 1 && lazyPresenter.isExpanded && lazyPresenter.window.allCellFrames.count == 64,
+           "explicit expansion loads the full candidate batch on demand exactly once")
+    let afterExpandMeasurements = lazyPresenter.window.textMeasurementCount
+    expect(afterExpandMeasurements == 64,
+           "expanding reuses already-measured collapsed candidates without duplicating width measurement",
+           detail: "measured=\(afterExpandMeasurements)")
+    lazyPresenter.window.highlight(2037)
+    lazyPresenter.collapse()
+    expect(!lazyPresenter.isExpanded && lazyPresenter.window.selectedIndex == 2037 &&
+           lazyPresenter.window.textMeasurementCount == afterExpandMeasurements,
+           "collapsing after expansion reuses cached widths and keeps the selected candidate")
+    lazyPresenter.update(candidates: collapsedPage, highlighted: 2000, hasMore: true,
+                         settings: settings, caretRect: caret, composition: "cixiang")
+    expect(lazyPresenter.window.selectedIndex == 2037 && expandLoadCalls == 1 &&
+           lazyPresenter.handleKey(code: 49, text: " ") && lazyPicked == 2037,
+           "an unchanged collapsed refresh preserves the already-loaded expanded batch and selection")
+    lazyPresenter.expand()
+    expect(lazyPresenter.isExpanded && expandLoadCalls == 1 &&
+           lazyPresenter.window.textMeasurementCount == afterExpandMeasurements,
+           "re-expanding the same composition avoids redundant engine reads and width measurements")
+    lazyPresenter.update(candidates: Array(distinct64.prefix(5)), highlighted: 2000, hasMore: true,
+                         settings: settings, caretRect: caret, composition: "cixiang2")
+    lazyPresenter.collapse()
+    lazyPresenter.update(candidates: Array(distinct64.prefix(5)), highlighted: 2000, hasMore: true,
+                         settings: settings, caretRect: caret, composition: "cixiang3")
+    lazyPresenter.expand()
+    expect(expandLoadCalls == 2 && lazyPresenter.isExpanded,
+           "a new composition reloads expanded candidates on demand when expanded")
+    lazyPresenter.hide()
+
+    // Filter edge case: hasMore reported true, but loader returns no extra candidates beyond the row.
+    let noExtraPresenter = QingTypeCandidatePresenter(showsWindow: false)
+    var noExtraLoads = 0
+    noExtraPresenter.onLoadExpandedCandidates = {
+      noExtraLoads += 1
+      return Array(distinct64.prefix(3))
+    }
+    noExtraPresenter.update(candidates: Array(distinct64.prefix(3)), highlighted: 2000, hasMore: true,
+                            settings: settings, caretRect: caret, composition: "short")
+    noExtraPresenter.expand()
+    expect(noExtraLoads == 1 && !noExtraPresenter.isExpanded && !noExtraPresenter.window.hasMoreCandidates &&
+           noExtraPresenter.window.toggleFrame == .zero,
+           "when lazy expansion finds no additional candidates, it stays collapsed and hides the chevron")
+    noExtraPresenter.hide()
+
+    // Lazy expansion still animates smoothly and reuses header controls.
+    reducedMotion = false
+    var animatedLazyLoads = 0
+    let animatedLazy = QingTypeCandidatePresenter(visibleScreen: { _ in animationScreen }, reduceMotion: { reducedMotion })
+    let animatedLazyWindow = animatedLazy.window
+    animatedLazy.onLoadExpandedCandidates = {
+      animatedLazyLoads += 1
+      return distinct64
+    }
+    animatedLazy.update(candidates: collapsedPage, highlighted: 2000, hasMore: true,
+                        settings: settings, caretRect: animationCaret, composition: "cixiang")
+    let lazyFirstButton = buttons(in: animatedLazyWindow.contentView).first { $0.title == "词项0" }!
+    animatedLazy.expand()
+    expect(animatedLazyLoads == 1 && animatedLazy.isExpanded && animatedLazyWindow.isTransitioning &&
+           buttons(in: animatedLazyWindow.contentView).contains { $0 === lazyFirstButton },
+           "lazy on-demand expansion preserves disclosure animation and header control reuse")
+    animatedLazy.hide()
+
+    // Vertical collapsed layout measures only the visible stacked page (not 64 and not twice).
+    let verticalPresenter = QingTypeCandidatePresenter(showsWindow: false)
+    let verticalSettings = QingTypeCandidateSettings(layout: "stacked", fontSize: 16, pageSize: 5)
+    verticalPresenter.update(candidates: distinct64, highlighted: 2000, settings: verticalSettings,
+                             caretRect: caret, composition: "vertical")
+    expect(verticalPresenter.window.textMeasurementCount == 5,
+           "vertical collapsed layout measures only the visible stacked page once",
+           detail: "measured=\(verticalPresenter.window.textMeasurementCount)")
+    verticalPresenter.hide()
+
     print("PASS: \(passed.count) candidate placement and interaction checks")
     passed.forEach { print("PASS: \($0)") }
     return true
@@ -509,6 +609,24 @@ enum QingTypeDiagnostics {
       try expect(committed == "你好", "commit equals 你好")
       type("qiyan")
       let pageBeforeRead = candidates()
+      let collapsedDirect = QingTypeCandidateSource.collapsedBatch(
+        api: api, session: session, pageCandidates: pageBeforeRead,
+        startingAt: 0, highlightedOffset: 0, pageSize: settings.pageSize, lastPage: false
+      )
+      try expect(collapsedDirect.candidates.map(\.text) == pageBeforeRead && collapsedDirect.hasMore,
+                 "collapsed batch reuses the current menu page and marks overflow without reading 64 items")
+      let collapsedLargerPage = QingTypeCandidateSource.collapsedBatch(
+        api: api, session: session, pageCandidates: pageBeforeRead,
+        startingAt: 0, highlightedOffset: 0, pageSize: settings.pageSize + 2, lastPage: false
+      )
+      try expect(collapsedLargerPage.candidates.count == settings.pageSize + 2 && collapsedLargerPage.hasMore,
+                 "collapsed batch fetches only the requested collapsed page size when larger than Rime menu page")
+      let collapsedLast = QingTypeCandidateSource.collapsedBatch(
+        api: api, session: session, pageCandidates: pageBeforeRead,
+        startingAt: 0, highlightedOffset: 0, pageSize: settings.pageSize, lastPage: true
+      )
+      try expect(collapsedLast.candidates.count == pageBeforeRead.count && !collapsedLast.hasMore,
+                 "collapsed batch on last page reports no extra candidates")
       let expanded = QingTypeCandidateSource.read(api: api, session: session, startingAt: 0, limit: 12)
       try expect(expanded.count > settings.pageSize, "native window receives candidates beyond the first row")
       try expect(Array(expanded.prefix(pageBeforeRead.count)).map(\.text) == pageBeforeRead && candidates() == pageBeforeRead,
@@ -589,7 +707,7 @@ enum QingTypeDiagnostics {
     app.setActivationPolicy(.accessory)
     let panel = QingTypeCandidatePresenter(showsWindow: !CommandLine.arguments.contains("--capture"))
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-      var settings = (try? QingTypeSettings.load()) ?? QingTypeSettings()
+      var settings = (try? QingTypeInputSettings.load()) ?? QingTypeInputSettings()
       if let flag = CommandLine.arguments.firstIndex(of: "--preview-font"), CommandLine.arguments.count > flag + 1,
          let size = Int(CommandLine.arguments[flag + 1]), (12...32).contains(size) { settings.fontSize = size }
       let words: [String]
@@ -599,7 +717,7 @@ enum QingTypeDiagnostics {
         words = ["你", "拟", "尼", "泥", "呢", "妳", "妮", "倪", "霓", "昵", "腻", "匿", "铌"]
       } else { words = ["你好", "拟好", "你", "呢", "泥", "妳", "倪", "霓", "昵", "腻", "匿", "铌"] }
       panel.update(candidates: words.enumerated().map { QingTypeCandidate(index: $0.offset, text: $0.element) },
-                   highlighted: 0, settings: settings,
+                   highlighted: 0, settings: settings.candidateSettings,
                    caretRect: NSRect(x: NSScreen.main!.frame.midX - 150, y: NSScreen.main!.frame.midY, width: 1, height: 24))
       if let flag = CommandLine.arguments.firstIndex(of: "--capture"), CommandLine.arguments.count > flag + 1 {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {

@@ -33,27 +33,38 @@ private struct CollapsedCandidateLayout {
   var widths: [CGFloat] = []
   var width: CGFloat = 0
 
-  init(candidates: [QingTypeCandidate], highlighted: Int, pointSize: CGFloat, pageSize: Int, screenWidth: CGFloat) {
+  init(candidates: [QingTypeCandidate], highlighted: Int, pointSize: CGFloat, pageSize: Int,
+       screenWidth: CGFloat, measureWidth: (String) -> CGFloat) {
     let chrome = QingTypeCandidateMetrics.chromeWidth
-    let natural = candidates.map { max(36, ceil(($0.text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: pointSize)]).width) + 25) }
     let selected = candidates.firstIndex { $0.index == highlighted } ?? 0
+    var naturalCache: [CGFloat?] = Array(repeating: nil, count: candidates.count)
+    func naturalWidth(at index: Int) -> CGFloat {
+      if let cached = naturalCache[index] { return cached }
+      let value = max(36, ceil(measureWidth(candidates[index].text)) + 25)
+      naturalCache[index] = value
+      return value
+    }
     var cursor = 0
     while cursor < candidates.count {
       // A single phrase wider than the usual capsule can use more of the
       // screen. It must never be forced into the old 180-point cell cap.
-      let limit = min(screenWidth, max(QingTypeCandidateMetrics.nativeWidth(pointSize: pointSize), natural[cursor] + chrome))
+      let limit = min(screenWidth, max(QingTypeCandidateMetrics.nativeWidth(pointSize: pointSize), naturalWidth(at: cursor) + chrome))
+      let maxCell = max(0, limit - chrome)
       var end = cursor
       var total = chrome
+      var pageWidths: [CGFloat] = []
+      pageWidths.reserveCapacity(pageSize)
       while end < candidates.count && end - cursor < pageSize {
-        let cell = min(natural[end], max(0, limit - chrome))
+        let cell = min(naturalWidth(at: end), maxCell)
         if end > cursor && total + cell > limit { break }
         total += cell
+        pageWidths.append(cell)
         end += 1
       }
       if selected < end {
         start = cursor
         self.candidates = Array(candidates[cursor..<end])
-        widths = Array(natural[cursor..<end]).map { min($0, max(0, limit - chrome)) }
+        widths = pageWidths
         width = end < min(candidates.count, cursor + pageSize) ? limit : total
         return
       }
@@ -75,15 +86,17 @@ private struct ExpandedCandidateLayout {
   var headerCount: Int { items.prefix { $0.row == 0 }.count }
   var bodyRows: Int { items.last?.row ?? 0 }
 
-  init(candidates: [QingTypeCandidate], pointSize: CGFloat, rowHeight: CGFloat, maxWidth: CGFloat) {
+  init(candidates: [QingTypeCandidate], pointSize: CGFloat, rowHeight: CGFloat, maxWidth: CGFloat,
+       measureWidth: (String) -> CGFloat) {
     width = min(maxWidth, QingTypeCandidateMetrics.nativeWidth(pointSize: pointSize))
     // Half-point boundaries are exact in binary and avoid fractional-metric
     // overlap with the chevron while matching the 2x reference's column spacing.
     let cellWidth = floor((width - QingTypeCandidateMetrics.chromeWidth) / 6 * 2) / 2
+    items.reserveCapacity(candidates.count)
     var row = 0
     var column = 0
     for candidate in candidates {
-      let textWidth = (candidate.text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: pointSize)]).width
+      let textWidth = measureWidth(candidate.text)
       let span = min(6, max(1, Int(ceil((textWidth + 25) / max(1, cellWidth)))))
       if column + span > 6 { row += 1; column = 0 }
       items.append(Item(frame: NSRect(x: QingTypeCandidateMetrics.leading + CGFloat(column) * cellWidth,
@@ -163,6 +176,12 @@ private final class CandidateCell: NSButton {
   override func mouseMoved(with event: NSEvent) { onHover?(candidate.index) }
   @objc private func pick() { onPick?(candidate.index) }
 
+  private static let truncatedStyle: NSParagraphStyle = {
+    let style = NSMutableParagraphStyle()
+    style.lineBreakMode = .byTruncatingTail
+    return style
+  }()
+
   override func draw(_ dirtyRect: NSRect) {
     if selectedCandidate {
       NSColor.controlAccentColor.setFill()
@@ -174,17 +193,17 @@ private final class CandidateCell: NSButton {
         .font: NSFont.systemFont(ofSize: max(8, pointSize * 0.46)),
         .foregroundColor: selectedCandidate ? NSColor.white : .secondaryLabelColor
       ])
-      label.draw(at: NSPoint(x: 4, y: (bounds.height - label.size().height) / 2))
+      let labelHeight = label.size().height
+      label.draw(at: NSPoint(x: 4, y: (bounds.height - labelHeight) / 2))
     }
-    let style = NSMutableParagraphStyle()
-    style.lineBreakMode = .byTruncatingTail
     let text = NSAttributedString(string: candidate.text, attributes: [
       .font: NSFont.systemFont(ofSize: pointSize),
       .foregroundColor: selectedCandidate ? NSColor.white : .labelColor,
-      .paragraphStyle: style
+      .paragraphStyle: Self.truncatedStyle
     ])
-    text.draw(in: NSRect(x: QingTypeCandidateMetrics.textInset, y: (bounds.height - text.size().height) / 2,
-                        width: max(0, bounds.width - 18), height: text.size().height))
+    let textHeight = text.size().height
+    text.draw(in: NSRect(x: QingTypeCandidateMetrics.textInset, y: (bounds.height - textHeight) / 2,
+                        width: max(0, bounds.width - 18), height: textHeight))
   }
 }
 
@@ -229,6 +248,10 @@ final class QingTypeExpandedCandidates: NSPanel {
   private var renderedCandidates: [QingTypeCandidate] = []
   private var renderedStyle = ""
   private var expandedLayout: ExpandedCandidateLayout?
+  private var widthCachePointSize: CGFloat = 0
+  private var widthCacheAttributes: [NSAttributedString.Key: Any] = [:]
+  private var widthCache: [String: CGFloat] = [:]
+  private(set) var textMeasurementCount = 0
   private let visibleScreen: (NSRect) -> NSRect
   private(set) var columns = 6
   private(set) var selectedIndex = 0
@@ -272,12 +295,53 @@ final class QingTypeExpandedCandidates: NSPanel {
   override var canBecomeKey: Bool { false }
   override var canBecomeMain: Bool { false }
 
+  private func measureTextWidth(_ text: String, pointSize: CGFloat) -> CGFloat {
+    if widthCachePointSize != pointSize {
+      widthCachePointSize = pointSize
+      widthCacheAttributes = [.font: NSFont.systemFont(ofSize: pointSize)]
+      widthCache.removeAll(keepingCapacity: true)
+    }
+    if let cached = widthCache[text] { return cached }
+    let measured = (text as NSString).size(withAttributes: widthCacheAttributes).width
+    textMeasurementCount += 1
+    if widthCache.count >= 512 { widthCache.removeAll(keepingCapacity: true) }
+    widthCache[text] = measured
+    return measured
+  }
+
+  func canExpand(candidates: [QingTypeCandidate], highlighted: Int, caretRect: NSRect,
+                 fontSize: Int, pageSize: Int, vertical: Bool) -> Bool {
+    guard !candidates.isEmpty else { return false }
+    let limit = max(1, pageSize)
+    if vertical {
+      let offset = candidates.firstIndex { $0.index == highlighted } ?? 0
+      let pageStart = offset / limit * limit
+      let rowCount = min(limit, max(0, candidates.count - pageStart))
+      return candidates.count > rowCount
+    }
+    let pointSize = CGFloat(fontSize)
+    let screen = visibleScreen(caretRect)
+    let compact = CollapsedCandidateLayout(
+      candidates: candidates,
+      highlighted: highlighted,
+      pointSize: pointSize,
+      pageSize: limit,
+      screenWidth: screen.width,
+      measureWidth: { self.measureTextWidth($0, pointSize: pointSize) }
+    )
+    return candidates.count > compact.candidates.count
+  }
+
   func present(candidates: [QingTypeCandidate], highlighted: Int, caretRect: NSRect,
-               fontSize: Int, pageSize: Int, expanded: Bool, vertical: Bool = false, show: Bool = true,
+               fontSize: Int, pageSize: Int, expanded: Bool, vertical: Bool = false,
+               hasMoreBeyondCandidates: Bool = false, show: Bool = true,
                animate: Bool = false) {
     guard !candidates.isEmpty else { orderOut(nil); return }
     let presentationChanged = self.expanded != expanded
-    let sameContext = self.candidates == candidates && self.caretRect == caretRect &&
+    let sameCandidates = self.candidates == candidates ||
+      (presentationChanged && !self.candidates.isEmpty && !candidates.isEmpty &&
+       (candidates.starts(with: self.candidates) || self.candidates.starts(with: candidates)))
+    let sameContext = sameCandidates && self.caretRect == caretRect &&
       self.fontSize == fontSize && self.pageSize == max(1, pageSize) && self.vertical == vertical
     let selectionChanged = self.selectedIndex != highlighted
     self.candidates = candidates
@@ -291,22 +355,42 @@ final class QingTypeExpandedCandidates: NSPanel {
     let rowHeight = max(28, pointSize + 10)
     let screen = visibleScreen(caretRect)
     let maxWidth = min(600, screen.width)
-    let offset = candidates.firstIndex { $0.index == highlighted } ?? 0
-    let compact = CollapsedCandidateLayout(candidates: candidates, highlighted: highlighted, pointSize: pointSize,
-                                           pageSize: self.pageSize, screenWidth: screen.width)
-    let pageStart = expanded ? 0 : vertical ? offset / self.pageSize * self.pageSize : compact.start
-    let row = vertical ? Array(candidates.dropFirst(pageStart).prefix(self.pageSize)) : compact.candidates
-    let widths = vertical ? row.map { max(36, ($0.text as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: pointSize)]).width + 25) } : compact.widths
     // Reserve the chevron's entire hit region, even for the last candidate.
     let chromeWidth = QingTypeCandidateMetrics.chromeWidth
-    var width = compact.width
-    if vertical { width = min(maxWidth, max(160, (widths.max() ?? 100) + chromeWidth)) }
-    let grid = expanded ? ExpandedCandidateLayout(candidates: candidates, pointSize: pointSize, rowHeight: rowHeight, maxWidth: maxWidth) : nil
+    let measure: (String) -> CGFloat = { self.measureTextWidth($0, pointSize: pointSize) }
+    let pageStart: Int
+    let row: [QingTypeCandidate]
+    let widths: [CGFloat]
+    let width: CGFloat
+    let grid: ExpandedCandidateLayout?
+    if expanded {
+      let layout = ExpandedCandidateLayout(candidates: candidates, pointSize: pointSize,
+                                           rowHeight: rowHeight, maxWidth: maxWidth, measureWidth: measure)
+      grid = layout
+      pageStart = 0
+      row = []
+      widths = []
+      width = layout.width
+    } else if vertical {
+      grid = nil
+      let offset = candidates.firstIndex { $0.index == highlighted } ?? 0
+      pageStart = offset / self.pageSize * self.pageSize
+      row = Array(candidates.dropFirst(pageStart).prefix(self.pageSize))
+      widths = row.map { max(36, measure($0.text) + 25) }
+      width = min(maxWidth, max(160, (widths.max() ?? 100) + chromeWidth))
+    } else {
+      grid = nil
+      let compact = CollapsedCandidateLayout(candidates: candidates, highlighted: highlighted, pointSize: pointSize,
+                                             pageSize: self.pageSize, screenWidth: screen.width, measureWidth: measure)
+      pageStart = compact.start
+      row = compact.candidates
+      widths = compact.widths
+      width = compact.width
+    }
     expandedLayout = grid
-    if let grid { width = grid.width }
     columns = expanded ? 6 : (vertical ? 1 : row.count)
     let headerCount = grid?.headerCount ?? row.count
-    hasMoreCandidates = candidates.count > headerCount
+    hasMoreCandidates = candidates.count > headerCount || hasMoreBeyondCandidates
     let bodyRows = grid?.bodyRows ?? 0
     let bodyHeight = min(CGFloat(min(4, bodyRows)) * rowHeight, max(0, screen.height - rowHeight - 12))
     let inset = QingTypeCandidateMetrics.verticalInset
@@ -324,7 +408,7 @@ final class QingTypeExpandedCandidates: NSPanel {
     if !willAnimate && self.frame != frame { setFrame(frame, display: false) }
     appearance = NSApp.effectiveAppearance
     setAccessibilityLabel(expanded ? "展开的清言候选" : "清言候选")
-    let style = "\(fontSize):\(pageSize):\(expanded):\(vertical):\(pageStart):\(width):\(height)"
+    let style = "\(fontSize):\(pageSize):\(expanded):\(vertical):\(pageStart):\(width):\(height):\(hasMoreCandidates)"
     let rebuild = renderedCandidates != candidates || renderedStyle != style
     var movingViews: [(NSView, NSRect)] = []
     let duration = expanded ? 0.18 : 0.14
@@ -471,6 +555,7 @@ final class QingTypeExpandedCandidates: NSPanel {
     candidates = []
     numberedCandidates = []
     renderedCandidates = []
+    widthCache.removeAll(keepingCapacity: false)
     hasMoreCandidates = false
     super.orderOut(sender)
   }

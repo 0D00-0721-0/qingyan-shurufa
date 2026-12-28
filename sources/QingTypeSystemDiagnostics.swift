@@ -106,7 +106,7 @@ enum QingTypeSystemDiagnostics {
           }
           let candidates = QingTypeCandidateSource.read(api: api, session: session, startingAt: 0, limit: 64)
           guard !candidates.isEmpty else { throw SettingsError.invalid("压力测试出现空候选。") }
-          presenter.update(candidates: candidates, highlighted: candidates[0].index, settings: settings,
+          presenter.update(candidates: candidates, highlighted: candidates[0].index, settings: QingTypeCandidateSettings(settings),
                            caretRect: NSRect(x: 300, y: 500, width: 1, height: 24), composition: input)
           if index % 10 == 0 { presenter.expand() } else { presenter.collapse() }
           if index % words.count == words.count - 1 {

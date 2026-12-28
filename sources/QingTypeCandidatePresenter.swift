@@ -6,8 +6,10 @@ final class QingTypeCandidatePresenter {
   let window: QingTypeExpandedCandidates
   private(set) var isExpanded = false
   var onSelect: ((Int) -> Void)?
+  var onLoadExpandedCandidates: (() -> [QingTypeCandidate])?
   private var candidates: [QingTypeCandidate] = []
-  private var settings = QingTypeSettings()
+  private var hasMoreBeyondSnapshot = false
+  private var settings = QingTypeCandidateSettings()
   private var caretRect = NSRect.zero
   private var awaitingCaret = false
   private var highlighted = 0
@@ -26,7 +28,8 @@ final class QingTypeCandidatePresenter {
     window.onHighlight = { [weak self] index in self?.highlighted = index }
   }
 
-  func update(candidates: [QingTypeCandidate], highlighted: Int, settings: QingTypeSettings, caretRect: NSRect, composition: String = "") {
+  func update(candidates: [QingTypeCandidate], highlighted: Int, hasMore: Bool = false,
+              settings: QingTypeCandidateSettings, caretRect: NSRect, composition: String = "") {
     guard !candidates.isEmpty else { hide(); return }
     guard QingTypeCandidatePlacement.isUsable(caretRect) else {
       // A client can return an empty line rect while changing focus. The last
@@ -36,8 +39,18 @@ final class QingTypeCandidatePresenter {
       return
     }
     awaitingCaret = false
+    let keepExpandedSnapshot = !isExpanded && !hasMoreBeyondSnapshot && hasMore &&
+      self.candidates.starts(with: candidates) &&
+      engineHighlight == highlighted && self.composition == composition
+    if keepExpandedSnapshot {
+      self.settings = settings
+      self.caretRect = caretRect
+      render()
+      return
+    }
     let resetSelection = self.candidates != candidates || engineHighlight != highlighted || self.composition != composition
     self.candidates = candidates
+    self.hasMoreBeyondSnapshot = hasMore
     self.settings = settings
     self.composition = composition
     engineHighlight = highlighted
@@ -52,12 +65,28 @@ final class QingTypeCandidatePresenter {
     guard !candidates.isEmpty, QingTypeCandidatePlacement.isUsable(caretRect) else { return }
     window.present(candidates: candidates, highlighted: highlighted, caretRect: caretRect,
                    fontSize: settings.fontSize, pageSize: settings.pageSize,
-                   expanded: isExpanded, vertical: settings.layout != "linear", show: showsWindow, animate: animate)
+                   expanded: isExpanded, vertical: settings.isVertical,
+                   hasMoreBeyondCandidates: hasMoreBeyondSnapshot, show: showsWindow, animate: animate)
   }
 
   func toggle() { isExpanded ? collapse() : expand() }
   func expand() {
     guard !isExpanded, !candidates.isEmpty, window.hasMoreCandidates else { return }
+    if hasMoreBeyondSnapshot, let loader = onLoadExpandedCandidates {
+      let loaded = loader()
+      hasMoreBeyondSnapshot = false
+      if !loaded.isEmpty {
+        candidates = loaded
+        if !candidates.contains(where: { $0.index == highlighted }) {
+          highlighted = candidates[0].index
+        }
+      }
+      if !window.canExpand(candidates: candidates, highlighted: highlighted, caretRect: caretRect,
+                           fontSize: settings.fontSize, pageSize: settings.pageSize, vertical: settings.isVertical) {
+        render(animate: false)
+        return
+      }
+    }
     isExpanded = true
     render(animate: true)
   }
@@ -125,6 +154,7 @@ final class QingTypeCandidatePresenter {
     awaitingCaret = false
     isExpanded = false
     candidates = []
+    hasMoreBeyondSnapshot = false
     composition = ""
     caretRect = .zero
   }

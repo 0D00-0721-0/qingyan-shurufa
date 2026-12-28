@@ -170,6 +170,97 @@ struct PersonalDictionaryTests {
     }
     try expect(rejectedManualConfiguration && !unexpectedDeployment && (try Data(contentsOf: directory.appendingPathComponent("default.custom.yaml"))) == manual,
                "rejected writes leave configuration unchanged and never invoke deployment")
+
+    // Issue 04: full-capacity (100,000 entries) export exceeding 10 MB must round-trip cleanly.
+    let fullWords: [PersonalWord] = (0..<QingTypePersonalDictionary.maxEntries).map { i in
+      let suffix = String(format: "%05d", i)
+      return PersonalWord(
+        text: "清言满容量测试长词条样例文本清言满容量测试长词条\(suffix)",
+        pinyin: "qing yan man rong liang ce shi chang ci tiao yang li wen ben",
+        weight: 1000 + (i % 9000)
+      )
+    }
+    let fullExported = try QingTypePersonalDictionary.export(fullWords, format: .csv)
+    try expect(fullExported.count > 10 * 1024 * 1024 && fullExported.count <= QingTypePersonalDictionary.maxImportBytes,
+               "legal full-capacity export exceeds the old 10 MB limit and stays within maxImportBytes")
+    let fullCSVURL = root.appendingPathComponent("full-capacity.csv")
+    try fullExported.write(to: fullCSVURL, options: .atomic)
+    let fullPreview = try QingTypePersonalDictionary.preview(url: fullCSVURL)
+    try expect(fullPreview.rows.count == QingTypePersonalDictionary.maxEntries && fullPreview.rows.allSatisfy { $0.error == nil },
+               "full-capacity 100000-entry export with header and >10 MB size re-imports without error")
+    let fullMerged = QingTypePersonalDictionary.merge(fullPreview, into: [], policy: .keepExisting)
+    try expect(fullMerged.words.count == QingTypePersonalDictionary.maxEntries &&
+               fullMerged.count(.added) == QingTypePersonalDictionary.maxEntries &&
+               fullMerged.count(.failed) == 0 && fullMerged.changedCount == QingTypePersonalDictionary.maxEntries,
+               "full-capacity re-import merges all 100000 entries with O(1) summary counts")
+
+    // Header + blank/comment lines do not count against maxEntries, while 100,001 data rows are rejected.
+    var commentedFull = "# comment\r\n\r\n" + String(decoding: fullExported, as: UTF8.self)
+    let commentedPreview = try QingTypePersonalDictionary.preview(text: commentedFull, format: .csv)
+    try expect(commentedPreview.rows.count == QingTypePersonalDictionary.maxEntries && commentedPreview.ignoredLines == 2,
+               "header, comments and blank lines do not reduce the 100000-entry import capacity")
+    commentedFull += "超出上限词,chao chu shang xian ci,1000\r\n"
+    try rejects({ _ = try QingTypePersonalDictionary.preview(text: commentedFull, format: .csv) }, "100001 data rows with header")
+    let headerlessOverflow = (0...QingTypePersonalDictionary.maxEntries).map { "词\($0),ci,1" }.joined(separator: "\n")
+    try rejects({ _ = try QingTypePersonalDictionary.preview(text: headerlessOverflow, format: .csv) }, "100001 data rows without header")
+
+    // Oversized file beyond maxImportBytes is still rejected before loading into memory.
+    let oversizedURL = root.appendingPathComponent("oversized.csv")
+    FileManager.default.createFile(atPath: oversizedURL.path, contents: nil)
+    let oversizedHandle = try FileHandle(forWritingTo: oversizedURL)
+    try oversizedHandle.truncate(atOffset: UInt64(QingTypePersonalDictionary.maxImportBytes + 1))
+    try oversizedHandle.close()
+    try rejects({ _ = try QingTypePersonalDictionary.preview(url: oversizedURL) }, "file larger than maxImportBytes")
+
+    // Issue 05: PersonalWordQueryState caches sorting and filtering across repeated refreshes.
+    let sampleWords = [
+      try PersonalWord(text: "绿洲", pinyin: "lv zhou", weight: 2000).normalized(),
+      try PersonalWord(text: "清言", pinyin: "qing yan", weight: 9000).normalized(),
+      try PersonalWord(text: "Alpha词", pinyin: "alpha ci", weight: 5000).normalized(),
+      try PersonalWord(text: "重行", pinyin: "chong xing", weight: 5000).normalized(),
+    ]
+    var queryState = PersonalWordQueryState()
+    try expect(queryState.update(words: sampleWords, sourceVersion: 1, query: "", sort: .pinyin) &&
+               queryState.sortComputeCount == 1 && queryState.filterComputeCount == 1 &&
+               queryState.visibleWords.map(\.pinyin) == ["alpha ci", "chong xing", "lv zhou", "qing yan"],
+               "initial query state sorts and indexes words once")
+    try expect(!queryState.update(words: sampleWords, sourceVersion: 1, query: "", sort: .pinyin) &&
+               queryState.sortComputeCount == 1 && queryState.filterComputeCount == 1,
+               "identical UI refresh skips both sorting and filtering")
+    try expect(queryState.update(words: sampleWords, sourceVersion: 1, query: "LÜ", sort: .pinyin) &&
+               queryState.sortComputeCount == 1 && queryState.filterComputeCount == 2 &&
+               queryState.visibleWords.map(\.text) == ["绿洲"],
+               "search query filters pre-sorted index without re-sorting and normalizes ü/u: query")
+    try expect(queryState.update(words: sampleWords, sourceVersion: 1, query: "alpha", sort: .pinyin) &&
+               queryState.sortComputeCount == 1 && queryState.filterComputeCount == 3 &&
+               queryState.visibleWords.map(\.text) == ["Alpha词"],
+               "case-insensitive text search works without re-sorting")
+    try expect(queryState.update(words: sampleWords, sourceVersion: 1, query: "", sort: .weight) &&
+               queryState.sortComputeCount == 2 && queryState.filterComputeCount == 4 &&
+               queryState.visibleWords.map(\.text) == ["清言", "Alpha词", "重行", "绿洲"],
+               "changing sort re-sorts once with descending weight and pinyin tie-break")
+    try expect(queryState.visibleByID[sampleWords[1].id]?.text == "清言" &&
+               queryState.visibleIDs == Set(sampleWords.map(\.id)),
+               "cached visible ID and lookup dictionary stay synchronized")
+    let updatedWords = sampleWords + [try PersonalWord(text: "新词", pinyin: "xin ci", weight: 10000).normalized()]
+    try expect(queryState.update(words: updatedWords, sourceVersion: 2, query: "", sort: .weight) &&
+               queryState.sortComputeCount == 3 && queryState.visibleWords.first?.text == "新词",
+               "bumping sourceVersion refreshes sorted and filtered results")
+
+    // Issue 06: PersonalImportMergeCache avoids repeating merge() across SwiftUI re-renders.
+    var mergeCache = PersonalImportMergeCache(preview: preview, existing: [original])
+    let cachedKeep1 = mergeCache.result(for: .keepExisting)
+    let cachedKeep2 = mergeCache.result(for: .keepExisting)
+    try expect(mergeCache.computeCount == 1 && cachedKeep1.summary == cachedKeep2.summary &&
+               cachedKeep1.words == cachedKeep2.words,
+               "repeated merge preview lookups for the same policy reuse cached result")
+    let cachedReplace = mergeCache.result(for: .replaceExisting)
+    try expect(mergeCache.computeCount == 2 && cachedReplace.words[0].weight == 3000,
+               "switching import conflict policy computes merge for the new policy")
+    _ = mergeCache.result(for: .keepExisting)
+    try expect(mergeCache.computeCount == 2,
+               "switching back to a previously computed conflict policy hits the cache")
+
     print("PASS: \(checks) personal dictionary, import/export and deployment-transaction checks")
   }
 }

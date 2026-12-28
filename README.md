@@ -87,7 +87,7 @@
 
 ```sh
 git clone https://github.com/0D00-0721-0/qingyan-shurufa.git
-cd qingtype
+cd qingyan-shurufa
 
 ./scripts/build-dev.sh
 ./scripts/test.sh

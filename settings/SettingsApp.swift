@@ -20,8 +20,21 @@ struct QingTypeSettingsApp: App {
 final class SettingsModel: ObservableObject {
   @Published var sampleText = ""
   @Published var section: SettingsSection = .welcome
-  @Published var settings = QingTypeSettings()
+  @Published var settings = QingTypeSettings() {
+    didSet {
+      if !Self.samePersonalWordsBuffer(settings.personalWords, oldValue.personalWords) {
+        personalWordsRevision &+= 1
+      }
+    }
+  }
+  private(set) var personalWordsRevision = 0
   @Published var saved = QingTypeSettings()
+
+  private static func samePersonalWordsBuffer(_ lhs: [PersonalWord], _ rhs: [PersonalWord]) -> Bool {
+    lhs.count == rhs.count && lhs.withUnsafeBufferPointer { a in
+      rhs.withUnsafeBufferPointer { b in a.baseAddress == b.baseAddress }
+    }
+  }
   @Published var message: String?
   @Published var failed = false
   @Published var loadFailed = false
