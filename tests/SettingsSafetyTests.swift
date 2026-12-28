@@ -83,10 +83,11 @@ struct SettingsSafetyTests {
     let runtimeDir = root.appendingPathComponent("runtime-cache")
     try FileManager.default.createDirectory(at: runtimeDir, withIntermediateDirectories: true)
     let cache = QingTypeInputSettingsCache(directory: runtimeDir)
-    let missingDefaults = try cache.load()
+    try cache.reload()
+    let missingDefaults = cache.current
     try expect(missingDefaults == QingTypeInputSettings() && cache.loadCount == 0,
                "missing settings.json returns lightweight defaults without decoding")
-    try expect((try cache.load()) == missingDefaults && cache.loadCount == 0,
+    try expect(cache.current == missingDefaults && cache.loadCount == 0,
                "repeated loads while settings.json is absent stay cached")
 
     var large = QingTypeSettings()
@@ -98,11 +99,12 @@ struct SettingsSafetyTests {
       PersonalWord(text: "词条\($0)", pinyin: "ci tiao", weight: 1000 + $0)
     }
     try large.save(to: runtimeDir)
-    let firstLoaded = try cache.load()
+    try cache.reload()
+    let firstLoaded = cache.current
     try expect(firstLoaded == QingTypeInputSettings(large) && cache.loadCount == 1,
                "first cached load decodes runtime UI fields accurately")
     for _ in 0..<25 {
-      let again = try cache.load()
+      let again = cache.current
       try expect(again == firstLoaded, "cached runtime settings remain consistent across repeated app switches")
     }
     try expect(cache.loadCount == 1, "repeated runtime loads reuse cache without re-reading settings.json")
@@ -111,33 +113,50 @@ struct SettingsSafetyTests {
     large.layout = "linear"
     large.useSystemCandidates = true
     try large.save(to: runtimeDir)
-    let refreshed = try cache.load()
+    try expect(cache.current == firstLoaded, "app switches never poll the settings file")
+    try cache.reload()
+    let refreshed = cache.current
     try expect(refreshed == QingTypeInputSettings(large) && cache.loadCount == 2,
                "atomic settings.json update refreshes cached runtime settings once")
-    try expect((try cache.load()) == refreshed && cache.loadCount == 2,
+    try expect(cache.current == refreshed && cache.loadCount == 2,
                "post-refresh loads hit cache again")
-    cache.invalidate()
-    try expect((try cache.load()) == refreshed && cache.loadCount == 3,
-               "explicit invalidation forces a reload")
+    try cache.reload()
+    try expect(cache.current == refreshed && cache.loadCount == 3,
+               "explicit reload decodes a fresh snapshot")
 
     // Verify lightweight decoder ignores personalWords without normalizing them.
     let unnormalizedPersonal = Data("""
     {"fontSize":19,"pageSize":6,"layout":"stacked","useSystemCandidates":true,"personalWords":[{"text":"#unnormalized","pinyin":"BAD123","weight":-5}]}
     """.utf8)
     try unnormalizedPersonal.write(to: runtimeDir.appendingPathComponent("settings.json"), options: .atomic)
-    let lightweight = try cache.load()
+    try cache.reload()
+    let lightweight = cache.current
     try expect(lightweight == QingTypeInputSettings(layout: "stacked", fontSize: 19, pageSize: 6, useSystemCandidates: true),
                "lightweight runtime decode skips personalWords normalization")
 
-    try FileManager.default.removeItem(at: runtimeDir.appendingPathComponent("settings.json"))
-    try expect((try cache.load()) == QingTypeInputSettings(),
-               "removing settings.json resets cached runtime settings to defaults")
+    let runtimeURL = runtimeDir.appendingPathComponent("settings.json")
+    for bad in ["{", #"{"layout":"other"}"#, #"{"fontSize":11}"#, #"{"fontSize":33}"#,
+                #"{"pageSize":2}"#, #"{"pageSize":10}"#, #"{"pageSize":null}"#,
+                #"{"pageSize":9223372036854775807}"#, #"{"useSystemCandidates":1}"#] {
+      try Data(bad.utf8).write(to: runtimeURL, options: .atomic)
+      try rejects { try cache.reload() }
+      try expect(cache.current == lightweight, "malformed or unsafe values retain the last good snapshot")
+    }
+    try FileManager.default.removeItem(at: runtimeURL)
+    try cache.reload()
+    try expect(cache.current == lightweight, "a transiently missing file preserves the previous snapshot")
+    for (font, size) in [(12, 3), (32, 9)] {
+      try Data("{\"fontSize\":\(font),\"pageSize\":\(size)}".utf8).write(to: runtimeURL, options: .atomic)
+      try cache.reload()
+      try expect(cache.current == QingTypeInputSettings(fontSize: font, pageSize: size),
+                 "valid boundary values restore normal loading and legacy defaults")
+    }
 
     let symlinkDir = root.appendingPathComponent("runtime-symlink")
     try FileManager.default.createSymbolicLink(at: symlinkDir, withDestinationURL: runtimeDir)
     let symlinkCache = QingTypeInputSettingsCache(directory: symlinkDir)
     try rejects { _ = try QingTypeInputSettings.load(from: symlinkDir) }
-    try rejects { _ = try symlinkCache.load() }
+    try rejects { try symlinkCache.reload() }
 
     print("PASS: \(checks) settings safety checks")
   }

@@ -142,8 +142,8 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
   }
 
   func loadSettings() {
-    inputSettingsCache.invalidate()
-    _ = currentInputSettings()
+    do { try inputSettingsCache.reload() }
+    catch { NSLog("清言候选配置读取失败，继续使用上一次有效设置。") }
     config = SquirrelConfig()
     if !config!.openBaseConfig() {
       return
@@ -157,12 +157,12 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
   }
 
   func currentInputSettings() -> QingTypeInputSettings {
-    (try? inputSettingsCache.load()) ?? QingTypeInputSettings()
+    inputSettingsCache.current
   }
 
-  func loadSettings(for schemaID: String) {
+  func loadSettings(for schemaID: String) -> QingTypePagingBindings {
     if schemaID.count == 0 || schemaID.first == "." {
-      return
+      return QingTypePagingBindings()
     }
     let schema = SquirrelConfig()
     if let panel = panel, let config = self.config {
@@ -174,7 +174,8 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
         panel.load(config: config, forDarkMode: true)
       }
     }
-    schema.close()
+    defer { schema.close() }
+    return schema.pagingBindings()
   }
 
   // AppKit can terminate without returning from run(). In-process Rime

@@ -1,4 +1,3 @@
-import Darwin
 import Foundation
 import Yams
 
@@ -9,6 +8,10 @@ struct QingTypeCandidateSettings: Equatable {
   var pageSize = 5
 
   var isVertical: Bool { layout != "linear" }
+
+  var isValid: Bool {
+    ["linear", "stacked"].contains(layout) && (12...32).contains(fontSize) && (3...9).contains(pageSize)
+  }
 
   init(layout: String = "linear", fontSize: Int = 16, pageSize: Int = 5) {
     self.layout = layout
@@ -57,43 +60,38 @@ struct QingTypeInputSettings: Codable, Equatable {
   init(from decoder: Decoder) throws {
     self.init()
     let values = try decoder.container(keyedBy: CodingKeys.self)
-    layout = try values.decodeIfPresent(String.self, forKey: .layout) ?? layout
-    fontSize = try values.decodeIfPresent(Int.self, forKey: .fontSize) ?? fontSize
-    pageSize = try values.decodeIfPresent(Int.self, forKey: .pageSize) ?? pageSize
-    useSystemCandidates = try values.decodeIfPresent(Bool.self, forKey: .useSystemCandidates) ?? useSystemCandidates
+    if values.contains(.layout) { layout = try values.decode(String.self, forKey: .layout) }
+    if values.contains(.fontSize) { fontSize = try values.decode(Int.self, forKey: .fontSize) }
+    if values.contains(.pageSize) { pageSize = try values.decode(Int.self, forKey: .pageSize) }
+    if values.contains(.useSystemCandidates) {
+      useSystemCandidates = try values.decode(Bool.self, forKey: .useSystemCandidates)
+    }
+    guard candidateSettings.isValid else { throw SettingsError.invalid("候选设置值超出支持范围。") }
   }
 
   static func load(from directory: URL = QingTypePaths.userDirectory) throws -> Self {
+    try read(from: directory) ?? Self()
+  }
+
+  fileprivate static func read(from directory: URL) throws -> Self? {
     try QingTypePaths.checkDirectory(directory)
     let url = directory.appendingPathComponent("settings.json")
-    guard FileManager.default.fileExists(atPath: url.path) else { return Self() }
     return try autoreleasepool {
-      let data = try Data(contentsOf: url)
-      return try JSONDecoder().decode(Self.self, from: data)
+      do {
+        let data = try Data(contentsOf: url)
+        return try JSONDecoder().decode(Self.self, from: data)
+      } catch CocoaError.fileReadNoSuchFile {
+        return nil
+      }
     }
   }
 }
 
-/// Caches lightweight runtime settings across app switches and schema changes,
-/// re-decoding settings.json only when its file metadata changes or the cache
-/// is explicitly invalidated on reload.
+/// The service reloads after startup and deployment. Switching clients or
+/// schemas only reads the published snapshot, even during a failed reload.
 final class QingTypeInputSettingsCache {
-  private struct FileStamp: Equatable {
-    var dev: dev_t
-    var ino: ino_t
-    var size: off_t
-    var mtimeSec: Int
-    var mtimeNsec: Int
-  }
-
-  private enum CacheState: Equatable {
-    case missing
-    case present(FileStamp)
-  }
-
   private let directory: URL
   private let lock = NSLock()
-  private var state: CacheState?
   private var cached = QingTypeInputSettings()
   private(set) var loadCount = 0
 
@@ -101,66 +99,18 @@ final class QingTypeInputSettingsCache {
     self.directory = directory
   }
 
-  func invalidate() {
+  var current: QingTypeInputSettings {
     lock.lock()
-    state = nil
-    lock.unlock()
+    defer { lock.unlock() }
+    return cached
   }
 
-  func load() throws -> QingTypeInputSettings {
-    try QingTypePaths.checkDirectory(directory)
-    let url = directory.appendingPathComponent("settings.json")
-    let currentState = try Self.fileState(at: url)
+  func reload() throws {
+    guard let loaded = try QingTypeInputSettings.read(from: directory) else { return }
     lock.lock()
-    if let state, state == currentState {
-      let value = cached
-      lock.unlock()
-      return value
-    }
-    lock.unlock()
-
-    let loaded: QingTypeInputSettings
-    switch currentState {
-    case .missing:
-      loaded = QingTypeInputSettings()
-    case .present:
-      loaded = try autoreleasepool {
-        let data = try Data(contentsOf: url)
-        return try JSONDecoder().decode(QingTypeInputSettings.self, from: data)
-      }
-    }
-
-    let postState = try? Self.fileState(at: url)
-    lock.lock()
-    if postState == currentState {
-      state = currentState
-      cached = loaded
-    } else {
-      state = nil
-    }
-    if case .present = currentState {
-      loadCount += 1
-    }
-    lock.unlock()
-    return loaded
-  }
-
-  private static func fileState(at url: URL) throws -> CacheState {
-    var info = stat()
-    if stat(url.path, &info) == 0 {
-      return .present(FileStamp(
-        dev: info.st_dev,
-        ino: info.st_ino,
-        size: info.st_size,
-        mtimeSec: info.st_mtimespec.tv_sec,
-        mtimeNsec: info.st_mtimespec.tv_nsec
-      ))
-    }
-    let code = errno
-    if code == ENOENT || code == ENOTDIR {
-      return .missing
-    }
-    throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+    defer { lock.unlock() }
+    cached = loaded
+    loadCount += 1
   }
 }
 
@@ -253,9 +203,7 @@ struct QingTypeSettings: Codable, Equatable {
     try QingTypePersonalDictionary.validate(personalWords)
     if let rimeIce { try QingTypeRimeIce.validate(rimeIce) }
     guard schema != "rime_ice" || rimeIce != nil else { throw SettingsError.invalid("请先安装完整雾凇方案，再选择雾凇拼音。") }
-    guard managedSchemaIDs.contains(schema),
-          ["linear", "stacked"].contains(layout), (12...32).contains(fontSize),
-          (3...9).contains(pageSize) else {
+    guard managedSchemaIDs.contains(schema), QingTypeCandidateSettings(self).isValid else {
       throw SettingsError.invalid("设置值超出支持范围。")
     }
     var codes = Set<String>()
