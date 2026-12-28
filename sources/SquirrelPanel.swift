@@ -10,7 +10,7 @@ import AppKit
 final class SquirrelPanel: NSPanel {
   private let view: SquirrelView
   private let back: NSVisualEffectView
-  var inputController: QingTypeInputController?
+  weak var inputController: QingTypeInputController?
 
   var position: NSRect
   private var screenRect: NSRect = .zero

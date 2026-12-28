@@ -30,7 +30,9 @@ final class QingTypeInputController: IMKInputController {
   private var currentApp: String = ""
   private var candidatePresenter: QingTypeCandidatePresenter?
   private var currentCandidateStart = 0
+  private var pagingBindings = QingTypePagingBindings()
   private var currentSettings = QingTypeInputSettings()
+  private var refreshAfterWake = false
 
 
   // swiftlint:disable:next cyclomatic_complexity
@@ -56,6 +58,13 @@ final class QingTypeInputController: IMKInputController {
     if let app = client?.bundleIdentifier(), currentApp != app {
       currentApp = app
       updateAppOptions()
+    }
+
+    // Reacquire caret geometry from the live IMK client before routing a
+    // digit or Space. Never commit, clear or recreate a live session on wake.
+    if refreshAfterWake {
+      refreshAfterWake = false
+      if let input = rimeAPI.get_input(session), input.pointee != 0 { rimeUpdate() }
     }
 
     switch event.type {
@@ -122,6 +131,10 @@ final class QingTypeInputController: IMKInputController {
                                                            caps: modifiers.contains(.capsLock))
         if rimeKeycode != 0 {
           let rimeModifiers = SquirrelKeycode.osxModifiersToRime(modifiers: modifiers)
+          if currentSettings.useSystemCandidates, let presenter = candidatePresenter,
+             let up = pagingBindings.direction(key: rimeKeycode, modifiers: rimeModifiers,
+                                               paged: (presenter.window.numberedCandidates.first?.index ?? 0) > 0),
+             presenter.page(up: up) { return true }
           if currentSettings.useSystemCandidates,
              candidatePresenter?.prepareForEngineKey(modifiers: rimeModifiers, highlight: {
                self.rimeAPI.highlight_candidate(self.session, $0)
@@ -151,8 +164,8 @@ final class QingTypeInputController: IMKInputController {
 
   // swiftlint:disable:next identifier_name
   func page(up: Bool) -> Bool {
-    var handled = false
-    handled = rimeAPI.change_page(session, up)
+    if currentSettings.useSystemCandidates, candidatePresenter?.page(up: up) == true { return true }
+    let handled = rimeAPI.change_page(session, up)
     if handled {
       rimeUpdate()
     }
@@ -206,13 +219,29 @@ final class QingTypeInputController: IMKInputController {
     self.client = client as? IMKTextInput
     // print("[DEBUG] initWithServer: \(server ?? .init()) delegate: \(delegate ?? "nil") client:\(client ?? "nil")")
     super.init(server: server, delegate: delegate, client: client)
+    let center = NSWorkspace.shared.notificationCenter
+    for name in [NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification] {
+      center.addObserver(self, selector: #selector(powerStateChanged(_:)), name: name, object: nil)
+    }
     createSession()
+  }
+
+  @objc private func powerStateChanged(_ notification: Notification) {
+    guard client != nil else { return }
+    clearChord()
+    lastModifiers = []
+    candidatePresenter?.hide()
+    currentCandidateStart = 0
+    if NSApp.squirrelAppDelegate.panel?.inputController === self { NSApp.squirrelAppDelegate.panel?.hide() }
+    refreshAfterWake = true
   }
 
   override func deactivateServer(_ sender: Any!) {
     NSLog("QingType session deactivated: %@", currentApp)
     // print("[DEBUG] deactivateServer: \(sender ?? "nil")")
     hidePalettes()
+    clearChord()
+    refreshAfterWake = false
     commitComposition(sender)
     client = nil
   }
@@ -298,6 +327,7 @@ final class QingTypeInputController: IMKInputController {
   }
 
   deinit {
+    NSWorkspace.shared.notificationCenter.removeObserver(self)
     destroySession()
   }
 }
@@ -356,6 +386,10 @@ private extension QingTypeInputController {
   }
 
   func createSession() {
+    candidatePresenter?.hide()
+    currentCandidateStart = 0
+    pagingBindings = QingTypePagingBindings()
+    clearChord()
     let app = client?.bundleIdentifier() ?? {
       QingTypeInputController.unknownAppCnt &+= 1
       return "UnknownApp\(QingTypeInputController.unknownAppCnt)"
@@ -457,7 +491,7 @@ private extension QingTypeInputController {
       // swiftlint:disable:next identifier_name
       if let schema_id = status.schema_id, schemaId == "" || schemaId != String(cString: schema_id) {
         schemaId = String(cString: schema_id)
-        NSApp.squirrelAppDelegate.loadSettings(for: schemaId)
+        pagingBindings = NSApp.squirrelAppDelegate.loadSettings(for: schemaId)
         // inline preedit
         currentSettings = NSApp.squirrelAppDelegate.currentInputSettings()
         if let panel = NSApp.squirrelAppDelegate.panel {
@@ -620,6 +654,10 @@ private extension QingTypeInputController {
           guard let self else { return }
           if self.rimeAPI.select_candidate(self.session, index) { self.rimeUpdate() }
         }
+        presenter.onPageOutsideSnapshot = { [weak self] index in
+          guard let self, self.session != 0 else { return }
+          if self.rimeAPI.highlight_candidate(self.session, index) { self.rimeUpdate() }
+        }
         presenter.onLoadExpandedCandidates = { [weak self] in
           guard let self, self.session != 0 else { return [] }
           return QingTypeCandidateSource.read(
@@ -640,13 +678,14 @@ private extension QingTypeInputController {
           startingAt: start,
           limit: QingTypeCandidateSource.expandedLimit
         )
-        if expandedCandidates.isEmpty {
+        let readFailed = expandedCandidates.isEmpty
+        if readFailed {
           expandedCandidates = candidates.enumerated().map {
             QingTypeCandidate(index: start + $0.offset, text: $0.element)
           }
         }
         candidatePresenter?.update(candidates: expandedCandidates, highlighted: start + highlighted,
-                                   hasMore: false, settings: currentSettings.candidateSettings,
+                                   hasMore: readFailed && !lastPage, settings: currentSettings.candidateSettings,
                                    caretRect: inputPos, composition: self.preedit)
       } else {
         let batch = QingTypeCandidateSource.collapsedBatch(

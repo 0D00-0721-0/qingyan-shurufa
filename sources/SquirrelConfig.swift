@@ -99,6 +99,21 @@ final class SquirrelConfig {
     return baseConfig?.getColor(option, inSpace: colorSpace)
   }
 
+  // Snapshot the schema's actual paging aliases once. A comma, period or
+  // bracket may be punctuation in another schema (including Rime Ice).
+  func pagingBindings() -> QingTypePagingBindings {
+    var result = QingTypePagingBindings()
+    guard isOpen else { return result }
+    let root = "key_binder/bindings"
+    for index in 0..<rimeAPI.config_list_size(&config, root) {
+      let path = "\(root)/@\(index)"
+      guard let accept = getString("\(path)/accept"), let send = getString("\(path)/send"),
+            let condition = getString("\(path)/when") else { continue }
+      result.add(accept: accept, send: send, condition: condition)
+    }
+    return result
+  }
+
   func getAppOptions(_ appName: String) -> [String: Bool] {
     let rootKey = "app_options/\(appName)"
     var appOptions = [String: Bool]()

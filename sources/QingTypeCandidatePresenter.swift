@@ -6,6 +6,7 @@ final class QingTypeCandidatePresenter {
   let window: QingTypeExpandedCandidates
   private(set) var isExpanded = false
   var onSelect: ((Int) -> Void)?
+  var onPageOutsideSnapshot: ((Int) -> Void)?
   var onLoadExpandedCandidates: (() -> [QingTypeCandidate])?
   private var candidates: [QingTypeCandidate] = []
   private var hasMoreBeyondSnapshot = false
@@ -48,6 +49,7 @@ final class QingTypeCandidatePresenter {
       render()
       return
     }
+    if isExpanded && hasMore { isExpanded = false }
     let resetSelection = self.candidates != candidates || engineHighlight != highlighted || self.composition != composition
     self.candidates = candidates
     self.hasMoreBeyondSnapshot = hasMore
@@ -63,24 +65,25 @@ final class QingTypeCandidatePresenter {
 
   private func render(animate: Bool = false) {
     guard !candidates.isEmpty, QingTypeCandidatePlacement.isUsable(caretRect) else { return }
-    window.present(candidates: candidates, highlighted: highlighted, caretRect: caretRect,
-                   fontSize: settings.fontSize, pageSize: settings.pageSize,
-                   expanded: isExpanded, vertical: settings.isVertical,
-                   hasMoreBeyondCandidates: hasMoreBeyondSnapshot, show: showsWindow, animate: animate)
+    // Let AppKit release detached controls before the next key in a burst.
+    autoreleasepool {
+      window.present(candidates: candidates, highlighted: highlighted, caretRect: caretRect,
+                     fontSize: settings.fontSize, pageSize: settings.pageSize,
+                     expanded: isExpanded, vertical: settings.isVertical,
+                     hasMoreBeyondCandidates: hasMoreBeyondSnapshot, show: showsWindow, animate: animate)
+    }
   }
 
   func toggle() { isExpanded ? collapse() : expand() }
   func expand() {
     guard !isExpanded, !candidates.isEmpty, window.hasMoreCandidates else { return }
-    if hasMoreBeyondSnapshot, let loader = onLoadExpandedCandidates {
+    if hasMoreBeyondSnapshot {
+      guard let loader = onLoadExpandedCandidates else { return }
       let loaded = loader()
+      // A failed or stale read must not consume the disclosure or the selection.
+      guard !loaded.isEmpty, loaded.starts(with: candidates) else { return }
+      candidates = loaded
       hasMoreBeyondSnapshot = false
-      if !loaded.isEmpty {
-        candidates = loaded
-        if !candidates.contains(where: { $0.index == highlighted }) {
-          highlighted = candidates[0].index
-        }
-      }
       if !window.canExpand(candidates: candidates, highlighted: highlighted, caretRect: caretRect,
                            fontSize: settings.fontSize, pageSize: settings.pageSize, vertical: settings.isVertical) {
         render(animate: false)
@@ -94,6 +97,28 @@ final class QingTypeCandidatePresenter {
     guard isExpanded else { return }
     isExpanded = false
     render(animate: true)
+  }
+
+  // Browse the row we actually drew. Within the snapshot, keep Rime's
+  // selection untouched just like hover. At an engine boundary ask for the
+  // adjacent absolute index, never a fixed-size jump from the current hover.
+  @discardableResult
+  func page(up: Bool) -> Bool {
+    guard !isExpanded, let first = window.numberedCandidates.first,
+          let last = window.numberedCandidates.last else { return false }
+    let target = up ? first.index - 1 : last.index + 1
+    guard target >= 0 else { return true }
+    if candidates.contains(where: { $0.index == target }) {
+      highlighted = target
+      render()
+    } else if up || hasMoreBeyondSnapshot || candidates.count == QingTypeCandidateSource.expandedLimit {
+      onPageOutsideSnapshot?(target)
+    }
+    if up, window.numberedCandidates.contains(where: { $0.index == target }),
+       let start = window.numberedCandidates.first {
+      window.highlight(start.index)
+    }
+    return true
   }
 
   func handleKey(_ event: NSEvent) -> Bool {
@@ -120,12 +145,14 @@ final class QingTypeCandidatePresenter {
     if awaitingCaret { return number != nil }
     guard !candidates.isEmpty else { return false }
     switch code {
+    case 116, 121: return page(up: code == 116)
     case 53:
       guard isExpanded else { return false }
       collapse()
     case 125 where !isExpanded:
+      guard window.hasMoreCandidates else { return false }
       expand()
-      return isExpanded
+      return true
     case 123, 124:
       guard isExpanded else { return false }
       window.move(horizontal: code == 123 ? -1 : 1, vertical: 0)

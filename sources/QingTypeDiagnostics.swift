@@ -22,6 +22,11 @@ enum QingTypeDiagnostics {
     let above = QingTypeCandidatePlacement.frame(size: size, caret: bottomCaret, screen: screen)
     expect(screen.contains(above) && above.minY == bottomCaret.maxY + 6, "bottom/right edge flips above and clamps on a negative-origin display")
     expect(!QingTypeCandidatePlacement.isUsable(.zero), "missing caret geometry cannot create a window at the screen origin")
+    let displays = [NSRect(x: 0, y: 0, width: 1440, height: 900), screen]
+    expect(QingTypeCandidatePlacement.screenIndex(for: NSRect(x: -350, y: 12, width: 0, height: 20), frames: displays) == 1 &&
+           QingTypeCandidatePlacement.screenIndex(for: NSRect(x: 0, y: 12, width: 0, height: 20), frames: displays) == 0 &&
+           QingTypeCandidatePlacement.screenIndex(for: .zero, frames: displays) == nil,
+           "zero-width carets resolve to the containing screen on both sides of a shared edge")
     let emptyLegacyView = SquirrelView(frame: .zero)
     expect(emptyLegacyView.contentRect == .zero && emptyLegacyView.convert(range: NSRange(location: NSNotFound, length: 1)) == nil,
            "empty legacy text layout and unknown ranges yield safe geometry")
@@ -113,6 +118,12 @@ enum QingTypeDiagnostics {
     picked = nil
     expect(presenter.handleKey(code: 19, text: "2") && picked == 301 &&
            presenter.handleKey(code: 26, text: "7") && picked == 301, "hidden compact candidates cannot be selected by falling through to Rime")
+    let firstHidden = 300 + window.cellFrames.count
+    expect(presenter.handleKey(code: 121, text: nil) && window.selectedIndex == firstHidden &&
+           presenter.handleKey(code: 18, text: "1") && picked == firstHidden,
+           "Page Down starts with the first hidden absolute index of a shortened row")
+    expect(presenter.handleKey(code: 116, text: nil) && window.selectedIndex == 300,
+           "Page Up returns to the first candidate in the preceding visual row")
     presenter.expand(); presenter.collapse()
     expect(window.cellFrames[0].width - 18 >= fullWidth && !presenter.isExpanded,
            "expand then collapse preserves the complete long first candidate")
@@ -121,6 +132,34 @@ enum QingTypeDiagnostics {
     expect(presenter.handleKey(code: 18, text: "1") && picked != 300 && picked != nil,
            "collapsing onto a later adaptive page maps its numbers to visible absolute indices")
     presenter.hide()
+    let pages = QingTypeCandidatePresenter(showsWindow: false)
+    let sequence = (0..<18).map { QingTypeCandidate(index: $0, text: $0 % 3 == 0 ? compactWords[0] : "词\($0)") }
+    func refreshPage(_ target: Int) {
+      let start = target / settings.pageSize * settings.pageSize
+      let end = min(start + settings.pageSize, sequence.count)
+      pages.update(candidates: Array(sequence[start..<end]), highlighted: target, hasMore: end < sequence.count,
+                   settings: settings, caretRect: caret, composition: "page")
+    }
+    pages.onPageOutsideSnapshot = refreshPage
+    refreshPage(0)
+    var rows = [[Int]]()
+    for _ in 0..<sequence.count {
+      let row = pages.window.numberedCandidates.map(\.index)
+      if row == rows.last { break }
+      rows.append(row)
+      if let last = row.last { pages.window.highlight(last) }
+      _ = pages.handleKey(code: 121, text: nil)
+    }
+    expect(rows.flatMap { $0 } == Array(sequence.indices),
+           "forward paging over long phrases, hover and partial final pages visits every index once")
+    for row in rows.dropLast().reversed() {
+      _ = pages.handleKey(code: 116, text: nil)
+      expect(pages.window.numberedCandidates.map(\.index) == row && pages.window.selectedIndex == row.first,
+             "reverse paging restores the exact prior row and first selection")
+    }
+    pages.hide()
+    expect(pages.window.bodyIdentity == nil && pages.window.numberedCandidates.isEmpty,
+           "hidden candidate windows release the document and number bindings")
     let otherScreen = NSRect(x: 1440, y: -200, width: 1024, height: 768)
     let movedCaret = NSRect(x: 1600, y: 500, width: 1, height: 24)
     let movedFrame = QingTypeCandidatePlacement.frame(size: size, caret: movedCaret, screen: otherScreen)
@@ -200,6 +239,30 @@ enum QingTypeDiagnostics {
     currentButton.performClick(nil)
     expect(!transitions.isExpanded && transitionPick == nil && !transitions.handleKey(code: 18, text: "1"),
            "an empty candidate snapshot ends interaction and ignores retained button actions")
+
+    let reuse = QingTypeCandidatePresenter(showsWindow: false)
+    var latePick: Int?
+    reuse.onSelect = { latePick = $0 }
+    reuse.update(candidates: firstSnapshot, highlighted: 1000, settings: settings, caretRect: caret)
+    let retainedButton = buttons(in: reuse.window.contentView).first { $0.title == "前词0" }!
+    let originalRow = retainedButton.superview
+    reuse.hide()
+    expect(retainedButton.title.isEmpty && retainedButton.toolTip == nil,
+           "idle buttons hold neither candidate text nor tooltip")
+    for i in 0..<60 {
+      autoreleasepool {
+        let items = (0..<5).map { QingTypeCandidate(index: $0, text: "词\(i)-\($0)") }
+        reuse.update(candidates: items, highlighted: 0, settings: settings, caretRect: caret)
+      }
+    }
+    let latestButton = buttons(in: reuse.window.contentView).first { $0.title == "词59-0" }
+    expect(originalRow != nil && latestButton?.superview === originalRow,
+           "the collapsed row keeps the same parent across updates and hide/show")
+    retainedButton.performClick(nil)
+    expect(latePick == nil && reuse.window.createdCellCount <= 30,
+           "repeated key updates reuse detached controls without reactivating a retained old button",
+           detail: "created=\(reuse.window.createdCellCount)")
+    reuse.hide()
 
     let nextClient = QingTypeCandidatePresenter(showsWindow: false)
     var nextClientPick: Int?
@@ -495,6 +558,33 @@ enum QingTypeDiagnostics {
            "a new composition reloads expanded candidates on demand when expanded")
     lazyPresenter.hide()
 
+    let retry = QingTypeCandidatePresenter(showsWindow: false)
+    var attempts = 0
+    retry.onLoadExpandedCandidates = {
+      attempts += 1
+      return attempts == 1 ? [] : distinct64
+    }
+    retry.update(candidates: collapsedPage, highlighted: 2000, hasMore: true,
+                 settings: settings, caretRect: caret, composition: "retry")
+    retry.expand()
+    expect(!retry.isExpanded && retry.window.hasMoreCandidates && retry.window.selectedIndex == 2000,
+           "an empty expanded read retains the row and disclosure for retry")
+    retry.expand()
+    expect(attempts == 2 && retry.isExpanded && retry.window.allCellFrames.count == 64,
+           "retry succeeds without a composition change")
+    retry.hide()
+    expect(retry.window.bodyIdentity == nil && !retry.isExpanded && !retry.handleKey(code: 49, text: " "),
+           "discarding a stale expanded view releases its cells and ignores stale selection")
+    retry.update(candidates: collapsedPage, highlighted: 2000, hasMore: true,
+                 settings: settings, caretRect: .zero, composition: "retry")
+    expect(retry.handleKey(code: 18, text: "1") && retry.window.numberedCandidates.isEmpty,
+           "an unavailable caret blocks hidden digits while placement recovers")
+    retry.update(candidates: collapsedPage, highlighted: 2000, hasMore: true,
+                 settings: settings, caretRect: ordinary, composition: "retry")
+    expect(!retry.isExpanded && retry.window.selectedIndex == 2000 && !retry.window.numberedCandidates.isEmpty,
+           "a fresh caret restores interaction without the old expanded layout")
+    retry.hide()
+
     // Filter edge case: hasMore reported true, but loader returns no extra candidates beyond the row.
     let noExtraPresenter = QingTypeCandidatePresenter(showsWindow: false)
     var noExtraLoads = 0
@@ -587,6 +677,15 @@ enum QingTypeDiagnostics {
         return (0..<Int(context.menu.num_candidates)).map { String(cString: values[$0].text) }
       }
       try expect(api.select_schema(session, "luna_pinyin_simp"), "select simplified pinyin")
+      let activeSchema = SquirrelConfig()
+      try expect(activeSchema.open(schemaID: "luna_pinyin_simp", baseConfig: nil), "open active schema for paging")
+      let bindings = activeSchema.pagingBindings()
+      activeSchema.close()
+      try expect(bindings.direction(key: UInt32(XK_equal), modifiers: 0, paged: false) == false &&
+                 bindings.direction(key: UInt32(XK_minus), modifiers: 0, paged: true) == true &&
+                 bindings.direction(key: UInt32(XK_comma), modifiers: 0, paged: false) == nil &&
+                 bindings.direction(key: UInt32(XK_equal), modifiers: kShiftMask.rawValue, paged: true) == nil,
+                 "paging aliases follow the deployed schema without consuming ordinary punctuation")
       type("nihao")
       let words = candidates()
       try expect(words.contains("你好"), "nihao produces 你好")
@@ -631,6 +730,42 @@ enum QingTypeDiagnostics {
       try expect(expanded.count > settings.pageSize, "native window receives candidates beyond the first row")
       try expect(Array(expanded.prefix(pageBeforeRead.count)).map(\.text) == pageBeforeRead && candidates() == pageBeforeRead,
                  "reading more candidates preserves the displayed page and order")
+      // Exercise the presenter and an actual Rime menu together. The fixture
+      // has enough long entries to force multiple visual rows per engine page.
+      _ = NSApplication.shared
+      let pager = QingTypeCandidatePresenter(showsWindow: false, visibleScreen: { _ in
+        NSRect(x: 0, y: 0, width: 280, height: 600)
+      })
+      func renderMenu(_ presenter: QingTypeCandidatePresenter) {
+        var context = RimeContext_stdbool.rimeStructInit()
+        guard api.get_context(session, &context) else { return }
+        defer { _ = api.free_context(&context) }
+        let menu = context.menu
+        let base = Int(menu.page_no) * Int(menu.page_size)
+        let items = (0..<Int(menu.num_candidates)).map {
+          QingTypeCandidate(index: base + $0, text: String(cString: menu.candidates[$0].text))
+        }
+        presenter.update(candidates: items, highlighted: base + Int(menu.highlighted_candidate_index),
+                         hasMore: !menu.is_last_page, settings: QingTypeCandidateSettings(settings),
+                         caretRect: NSRect(x: 40, y: 280, width: 0, height: 20), composition: "qiyan")
+      }
+      pager.onPageOutsideSnapshot = { [weak pager] index in
+        if let pager, api.highlight_candidate(session, index) { renderMenu(pager) }
+      }
+      renderMenu(pager)
+      try expect(pager.window.numberedCandidates.count < settings.pageSize, "long fixture reduces the visible row")
+      var seen = [QingTypeCandidate]()
+      for _ in 0..<settings.pageSize {
+        seen += pager.window.numberedCandidates
+        _ = pager.handleKey(code: 121, text: nil)
+        if seen.count >= settings.pageSize { break }
+      }
+      try expect(seen == collapsedDirect.candidates && pager.window.numberedCandidates.first == expanded[settings.pageSize],
+                 "adaptive paging reaches the next Rime page without skipping or repeating candidates")
+      _ = pager.handleKey(code: 116, text: nil)
+      try expect(pager.window.numberedCandidates.last == seen.last && candidates() == pageBeforeRead,
+                 "reverse navigation crosses the Rime boundary onto the previous final row")
+      pager.hide()
       let later = expanded[settings.pageSize + 1]
       try expect(api.highlight_candidate(session, later.index), "native highlight synchronizes a candidate on a later page")
       _ = api.process_key(session, Int32(Character("2").asciiValue!), 0)

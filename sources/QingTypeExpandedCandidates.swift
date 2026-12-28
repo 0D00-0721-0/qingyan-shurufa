@@ -113,6 +113,16 @@ enum QingTypeCandidatePlacement {
     [rect.minX, rect.minY, rect.width, rect.height].allSatisfy(\.isFinite) && rect.height > 0 && rect.width >= 0
   }
 
+  // A zero-width insertion point has no intersection area. Prefer the screen
+  // containing its anchor, including the right-hand screen at a shared edge.
+  static func screenIndex(for caret: NSRect, frames: [NSRect]) -> Int? {
+    guard isUsable(caret) else { return nil }
+    let anchor = NSPoint(x: caret.minX, y: caret.midY)
+    if let index = frames.firstIndex(where: { $0.contains(anchor) }) { return index }
+    let probe = NSRect(x: caret.minX, y: caret.minY, width: max(1, caret.width), height: caret.height)
+    return frames.firstIndex { $0.intersects(probe) }
+  }
+
   static func frame(size: NSSize, caret: NSRect, screen: NSRect, preferAbove: Bool = false) -> NSRect {
     let width = min(size.width, screen.width)
     let height = min(size.height, screen.height)
@@ -139,26 +149,40 @@ private final class CandidateBackdrop: CandidateContentView {
 }
 
 private final class CandidateCell: NSButton {
-  let candidate: QingTypeCandidate
-  let number: Int?
-  let pointSize: CGFloat
+  private(set) var candidate = QingTypeCandidate(index: -1, text: "")
+  private(set) var number: Int?
+  private(set) var pointSize: CGFloat = 0
   var selectedCandidate = false { didSet { needsDisplay = true } }
   var onPick: ((Int) -> Void)?
   var onHover: ((Int) -> Void)?
 
-  init(candidate: QingTypeCandidate, number: Int?, pointSize: CGFloat) {
-    self.candidate = candidate
-    self.number = number
-    self.pointSize = pointSize
-    super.init(frame: .zero)
-    title = candidate.text
-    toolTip = candidate.text
+  override init(frame frameRect: NSRect) {
+    super.init(frame: frameRect)
     isBordered = false
     refusesFirstResponder = true
     setButtonType(.momentaryPushIn)
     target = self
     action = #selector(pick)
+  }
+
+  func configure(_ candidate: QingTypeCandidate, number: Int?, pointSize: CGFloat) {
+    self.candidate = candidate
+    self.number = number
+    self.pointSize = pointSize
+    title = candidate.text
+    toolTip = candidate.text
     setAccessibilityLabel(number.map { "\($0) \(candidate.text)" } ?? candidate.text)
+  }
+
+  func reset() {
+    onPick = nil
+    onHover = nil
+    candidate = .init(index: -1, text: "")
+    number = nil
+    selectedCandidate = false
+    title = ""
+    toolTip = nil
+    setAccessibilityLabel(nil)
   }
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
   override var isFlipped: Bool { true }
@@ -232,13 +256,40 @@ final class QingTypeExpandedCandidates: NSPanel {
   var onToggle: (() -> Void)?
   private var candidates: [QingTypeCandidate] = []
   private var cells: [CandidateCell] = []
+  private var spareCells: [CandidateCell] = []
+  private(set) var createdCellCount = 0
+
+  // AppKit creates observation state for each new button attached to a
+  // window. Keep a bounded set of blank controls. Never bind a retained
+  // button (e.g. a delayed click) to a candidate from another snapshot.
+  private func acquireCell() -> CandidateCell {
+    for i in spareCells.indices.reversed() where isKnownUniquelyReferenced(&spareCells[i]) {
+      spareCells.swapAt(i, spareCells.count - 1)
+      return spareCells.removeLast()
+    }
+    createdCellCount += 1
+    return CandidateCell(frame: .zero)
+  }
+
+  private func recycleDetached(_ retired: [CandidateCell]) {
+    for cell in retired where cell.window == nil {
+      cell.removeFromSuperview()
+      cell.reset()
+      if spareCells.count < QingTypeCandidateSource.expandedLimit { spareCells.append(cell) }
+    }
+  }
+
   private let backdrop = CandidateBackdrop(frame: .zero)
+  // Keep the same parent when the row changes. Reattaching a reused
+  // button to a new parent on each keystroke still creates AppKit observers.
+  private let header = CandidateRowsView(frame: .zero)
+  private let divider = NSBox(frame: .zero)
   private let scroll = NSScrollView()
   private var disclosureButton: NSButton?
   private let reduceMotion: () -> Bool
   private var transitionID = 0
   private(set) var isTransitioning = false
-  private var numberedCandidates: [QingTypeCandidate] = []
+  private(set) var numberedCandidates: [QingTypeCandidate] = []
   private var expanded = false
   private var placedAbove = false
   private var vertical = false
@@ -265,7 +316,9 @@ final class QingTypeExpandedCandidates: NSPanel {
   init(visibleScreen: ((NSRect) -> NSRect)? = nil, reduceMotion: (() -> Bool)? = nil) {
     self.reduceMotion = reduceMotion ?? { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
     self.visibleScreen = visibleScreen ?? { caret in
-      (NSScreen.screens.first { $0.frame.intersects(caret) } ?? NSScreen.main)?.visibleFrame
+      let screens = NSScreen.screens
+      let match = QingTypeCandidatePlacement.screenIndex(for: caret, frames: screens.map(\.frame))
+      return (match.map { screens[$0] } ?? NSScreen.main)?.visibleFrame
         ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
     }
     super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
@@ -283,6 +336,13 @@ final class QingTypeExpandedCandidates: NSPanel {
     backdrop.layer?.masksToBounds = true
     backdrop.layer?.cornerCurve = .continuous
     contentView = backdrop
+    backdrop.addSubview(header)
+    divider.boxType = .separator
+    scroll.drawsBackground = false
+    scroll.borderType = .noBorder
+    scroll.hasVerticalScroller = true
+    scroll.autohidesScrollers = true
+    scroll.scrollerStyle = .overlay
     if let image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: "展开候选") {
       let button = NSButton(image: image, target: self, action: #selector(toggle))
       button.isBordered = false
@@ -418,7 +478,8 @@ final class QingTypeExpandedCandidates: NSPanel {
       let oldCells = cells
       // Keep one surface throughout the transition. New rows are revealed by
       // clipping as the window grows; glyphs are never stretched as a bitmap.
-      backdrop.subviews.filter { $0 !== scroll && $0 !== disclosureButton }.forEach { $0.removeFromSuperview() }
+      header.subviews.forEach { $0.removeFromSuperview() }
+      divider.removeFromSuperview()
       let radius = expanded ? 16 : (vertical ? 12 : height / 2)
       let previousRadius = backdrop.layer?.presentation()?.cornerRadius ?? backdrop.layer?.cornerRadius ?? radius
       CATransaction.begin()
@@ -433,16 +494,11 @@ final class QingTypeExpandedCandidates: NSPanel {
         rounding.timingFunction = CAMediaTimingFunction(name: .easeOut)
         backdrop.layer?.add(rounding, forKey: "disclosureRadius")
       }
-      let header = CandidateRowsView(frame: NSRect(x: 0, y: inset, width: width, height: expanded ? rowHeight : height - inset * 2))
+      header.frame = NSRect(x: 0, y: inset, width: width, height: expanded ? rowHeight : height - inset * 2)
       header.rowHeight = rowHeight
-      backdrop.addSubview(header)
+      header.needsDisplay = true
       let body = CandidateRowsView(frame: NSRect(x: 0, y: 0, width: width, height: CGFloat(bodyRows) * rowHeight))
       body.rowHeight = rowHeight
-      scroll.drawsBackground = false
-      scroll.borderType = .noBorder
-      scroll.hasVerticalScroller = true
-      scroll.autohidesScrollers = true
-      scroll.scrollerStyle = .overlay
       if expanded {
         scroll.frame = NSRect(x: 0, y: rowHeight + inset, width: width, height: bodyHeight)
         scroll.documentView = body
@@ -464,7 +520,8 @@ final class QingTypeExpandedCandidates: NSPanel {
         let reused = willAnimate && inHeader ? oldCells.first {
           $0.candidate == candidate && $0.number == number && $0.pointSize == pointSize
         } : nil
-        let cell = reused ?? CandidateCell(candidate: candidate, number: number, pointSize: pointSize)
+        let cell = reused ?? acquireCell()
+        if reused == nil { cell.configure(candidate, number: number, pointSize: pointSize) }
         let previousFrame = cell.frame
         if let grid {
           cell.frame = grid.items[index].frame.offsetBy(dx: 0, dy: inHeader ? 0 : -rowHeight)
@@ -501,12 +558,12 @@ final class QingTypeExpandedCandidates: NSPanel {
         if willAnimate { movingViews.append((toggle, toggleFrame)) }
         else { toggle.frame = toggleFrame; toggle.frameCenterRotation = expanded ? 180 : 0 }
         if !expanded && !vertical {
-          let divider = NSBox(frame: NSRect(x: toggleFrame.minX, y: 4.5, width: 0.5, height: max(0, height - 9)))
-          divider.boxType = .separator
+          divider.frame = NSRect(x: toggleFrame.minX, y: 4.5, width: 0.5, height: max(0, height - 9))
           backdrop.addSubview(divider)
         }
         backdrop.addSubview(toggle)
       } else { disclosureButton?.removeFromSuperview() }
+      recycleDetached(oldCells)
     }
     updateHighlight(scrollToSelection: rebuild || selectionChanged)
     if willAnimate {
@@ -551,10 +608,16 @@ final class QingTypeExpandedCandidates: NSPanel {
   override func orderOut(_ sender: Any?) {
     stopTransition()
     // Invalidate retained controls and their number mapping across sessions.
+    let retired = cells
     cells = []
     candidates = []
     numberedCandidates = []
     renderedCandidates = []
+    expandedLayout = nil
+    scroll.documentView = nil
+    header.subviews.forEach { $0.removeFromSuperview() }
+    divider.removeFromSuperview()
+    recycleDetached(retired)
     widthCache.removeAll(keepingCapacity: false)
     hasMoreCandidates = false
     super.orderOut(sender)
