@@ -15,7 +15,7 @@ struct QingTypeApplyError: LocalizedError {
 // Operates only on the exact generated configuration names. Runtime databases,
 // imported assets, and user-learning files are outside this transaction.
 enum QingTypeConfigurationApply {
-  static func apply(_ settings: QingTypeSettings, to directory: URL,
+  static func apply(_ settings: QingTypeSettings, to directory: URL, replacing expected: QingTypeSettings? = nil,
                     deploy: () async throws -> QingTypeDeploymentReport) async throws -> QingTypeDeploymentReport {
     let attempted = try settings.generatedFiles()
     let manager = FileManager.default
@@ -27,6 +27,14 @@ enum QingTypeConfigurationApply {
     var saved = false
     do {
       try settings.save(to: directory) { snapshot in
+        // Check the exact pre-write snapshot, including edits made while the
+        // settings window was open. A stale draft must never replace them.
+        if let expected {
+          let current = try snapshot["settings.json"].map { try JSONDecoder().decode(QingTypeSettings.self, from: $0) }
+          guard (current ?? QingTypeSettings()) == expected else {
+            throw SettingsError.invalid("settings.json 已在外部修改。请退出并重新打开清言设置，核对后点“保存并应用”。")
+          }
+        }
         try manager.createDirectory(at: backup, withIntermediateDirectories: true)
         for (name, data) in snapshot { try data.write(to: backup.appendingPathComponent(name), options: .atomic) }
         let absent = attempted.keys.filter { snapshot[$0] == nil }.sorted()

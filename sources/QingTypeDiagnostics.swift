@@ -44,6 +44,12 @@ enum QingTypeDiagnostics {
     settings.pageSize = 7
     let values = (100..<164).map { QingTypeCandidate(index: $0, text: "词条") }
     let presenter = QingTypeCandidatePresenter(showsWindow: false)
+    let launch = QingTypeInputService.launchConfiguration()
+    expect(!launch.hides && !launch.activates && !launch.hidesOthers,
+           "maintenance starts the input service without hiding it or activating it over the client")
+    expect(!presenter.window.canHide && !legacyPanel.canHide &&
+           presenter.window.styleMask.contains(.nonactivatingPanel) && legacyPanel.styleMask.contains(.nonactivatingPanel),
+           "both candidate styles opt out of application hiding and remain nonactivating")
     let identity = ObjectIdentifier(presenter.window)
     let caret = NSRect(x: 300, y: 500, width: 1, height: 24)
     var picked: Int?

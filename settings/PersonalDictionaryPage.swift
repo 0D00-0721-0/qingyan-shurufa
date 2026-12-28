@@ -7,7 +7,12 @@ struct PersonalDictionaryPage: View {
   @State private var query = ""
   @State private var sort = PersonalWordSort.pinyin
   @State private var selection = Set<UUID>()
-  @State private var editor: PersonalWord?
+  private struct Edit: Identifiable {
+    let word: PersonalWord
+    let revision: Int
+    var id: UUID { word.id }
+  }
+  @State private var editor: Edit?
   @State private var preview: PersonalImportPreview?
   @State private var queryState = PersonalWordQueryState()
 
@@ -16,7 +21,7 @@ struct PersonalDictionaryPage: View {
   }
 
   private var selectedWord: PersonalWord? {
-    selection.count == 1 ? selection.first.flatMap { queryState.visibleByID[$0] } : nil
+    selection.count == 1 ? selection.first.flatMap { queryState.visibleWord(id: $0) } : nil
   }
 
   var body: some View {
@@ -39,7 +44,9 @@ struct PersonalDictionaryPage: View {
         }
         HStack(spacing: 12) {
           Button("新增", systemImage: "plus", action: addWord)
-          Button("编辑", systemImage: "pencil") { editor = selectedWord }.disabled(pending || selectedWord == nil)
+          Button("编辑", systemImage: "pencil") {
+            if let selectedWord { editor = Edit(word: selectedWord, revision: model.personalWordsRevision) }
+          }.disabled(pending || selectedWord == nil)
           Button("删除", systemImage: "minus") {
             model.settings.personalWords.removeAll { selection.contains($0.id) }
             selection = []
@@ -64,11 +71,8 @@ struct PersonalDictionaryPage: View {
             Button("清空搜索") { query = "" }
           }.frame(minHeight: 215)
         } else {
-          Table(words, selection: $selection) {
-            TableColumn("词语", value: \.text).width(min: 120)
-            TableColumn("拼音", value: \.pinyin).width(min: 140)
-            TableColumn("词频") { Text(String($0.weight)).monospacedDigit() }.width(85)
-          }.frame(height: 320).disabled(pending)
+          PersonalWordTable(words: words, rows: queryState.visibleRows, resultID: queryState.resultID, selection: $selection)
+            .frame(height: 320).disabled(pending)
         }
         HStack {
           Text("\(model.settings.personalWords.count) 条词语\(query.isEmpty ? "" : " · 显示 \(words.count) 条")")
@@ -90,7 +94,7 @@ struct PersonalDictionaryPage: View {
         let next = try await queryState.results(for: requested, words: model.settings.personalWords)
         guard !Task.isCancelled, request == requested else { return }
         queryState = next
-        selection.formIntersection(next.visibleIDs)
+        selection = selection.filter { next.visibleRows[$0] != nil }
       } catch is CancellationError {
         return
       } catch {
@@ -98,10 +102,20 @@ struct PersonalDictionaryPage: View {
         model.message = error.localizedDescription
       }
     }
-    .sheet(item: $editor) { value in
-      PersonalWordEditor(word: value) { word in
-        model.settings.personalWords = try QingTypePersonalDictionary.upsert(word, in: model.settings.personalWords)
-        selection = [word.id]
+    .sheet(item: $editor) { edit in
+      PersonalWordEditor(word: edit.word) { word in
+        let requested = request
+        guard requested.sourceVersion == edit.revision else {
+          throw SettingsError.invalid("词库已变更，请关闭编辑窗口后重试。")
+        }
+        let result = try await queryState.upserting(word, in: model.settings.personalWords, for: requested)
+        try Task.checkCancellation()
+        guard request == requested, !model.busy, !model.loadFailed else {
+          throw SettingsError.invalid("词库状态已变更，请关闭编辑窗口后重试。")
+        }
+        model.settings.personalWords = result.words
+        queryState = result.state
+        selection = result.state.visibleRows[word.id] != nil ? [word.id] : []
       }
     }
     .sheet(item: $preview) { value in
@@ -115,7 +129,7 @@ struct PersonalDictionaryPage: View {
   }
 
   private func addWord() {
-    editor = PersonalWord(text: "", pinyin: "")
+    editor = Edit(word: PersonalWord(text: "", pinyin: ""), revision: model.personalWordsRevision)
   }
 
   private func chooseImport() {
@@ -156,14 +170,15 @@ struct PersonalDictionaryPage: View {
 
 private struct PersonalWordEditor: View {
   let word: PersonalWord
-  let onSave: (PersonalWord) throws -> Void
+  let onSave: @MainActor (PersonalWord) async throws -> Void
   @Environment(\.dismiss) private var dismiss
   @State private var text: String
   @State private var pinyin: String
   @State private var weight: String
   @State private var error: String?
+  @State private var submission: PersonalWord?
 
-  init(word: PersonalWord, onSave: @escaping (PersonalWord) throws -> Void) {
+  init(word: PersonalWord, onSave: @escaping @MainActor (PersonalWord) async throws -> Void) {
     self.word = word
     self.onSave = onSave
     _text = State(initialValue: word.text)
@@ -182,18 +197,30 @@ private struct PersonalWordEditor: View {
         .font(.caption).foregroundStyle(.secondary)
       if let error { Text(error).foregroundStyle(.red).font(.callout) }
       HStack {
+        if submission != nil { ProgressView().controlSize(.small) }
         Spacer()
         Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
         Button("完成") {
-          do {
-            guard let value = Int(weight.trimmingCharacters(in: .whitespaces)) else { throw SettingsError.invalid("词频不是整数。") }
-            let updated = try PersonalWord(id: word.id, text: text, pinyin: pinyin, weight: value).normalized()
-            try onSave(updated)
-            dismiss()
-          } catch { self.error = error.localizedDescription }
+          guard let value = Int(weight.trimmingCharacters(in: .whitespaces)) else { error = "词频不是整数。"; return }
+          error = nil
+          submission = PersonalWord(id: word.id, text: text, pinyin: pinyin, weight: value)
         }.keyboardShortcut(.defaultAction)
       }
     }.padding(24).frame(width: 450)
+    .disabled(submission != nil)
+    .interactiveDismissDisabled(submission != nil)
+    .task(id: submission) {
+      guard let submitted = submission else { return }
+      do {
+        try await onSave(submitted)
+        dismiss()
+      } catch is CancellationError {
+        submission = nil
+      } catch {
+        self.error = error.localizedDescription
+        submission = nil
+      }
+    }
   }
 }
 

@@ -31,6 +31,8 @@ struct MaintenancePage: View {
       }
       GroupBox("诊断与反馈") {
         VStack(alignment: .leading, spacing: 12) {
+          Text("手动修改 settings.json 后，候选外观需重新部署或重启输入服务才会刷新。修改词库、方案等配置后，请重新打开清言设置，核对并点“保存并应用”。")
+            .font(.callout).foregroundStyle(.secondary)
           Text("导出版本、输入源状态、屏幕信息及配置统计，便于排查兼容性问题。报告不包含词条、输入内容或学习记录。")
             .font(.callout).foregroundStyle(.secondary)
           HStack(spacing: 14) {

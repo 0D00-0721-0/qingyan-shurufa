@@ -329,6 +329,7 @@ final class QingTypeExpandedCandidates: NSPanel {
     hasShadow = true
     isReleasedWhenClosed = false
     hidesOnDeactivate = false
+    canHide = false
     acceptsMouseMovedEvents = true
     collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
     backdrop.wantsLayer = true
@@ -584,7 +585,13 @@ final class QingTypeExpandedCandidates: NSPanel {
         }
       })
     }
-    if show && !isVisible { orderFrontRegardless() }
+    if show {
+      // The system or a manual launch may have hidden the service. Restore
+      // only on a real presentation, without taking focus from the IMK client.
+      let wasHidden = NSApp.isHidden
+      if wasHidden { NSApp.unhideWithoutActivation() }
+      if wasHidden || !isVisible { orderFrontRegardless() }
+    }
   }
 
   private func stopTransition() {

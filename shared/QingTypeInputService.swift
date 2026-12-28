@@ -2,6 +2,14 @@ import AppKit
 import Darwin
 
 enum QingTypeInputService {
+  static func launchConfiguration() -> NSWorkspace.OpenConfiguration {
+    let configuration = NSWorkspace.OpenConfiguration()
+    configuration.activates = false
+    // A hidden launch can leave IMK composition active with no candidate UI.
+    configuration.hides = false
+    return configuration
+  }
+
   static func running(bundleIdentifier: String = QingTypeAppInstallation.bundleID) -> [NSRunningApplication] {
     NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier)
       .filter { !hasExited($0.processIdentifier) }

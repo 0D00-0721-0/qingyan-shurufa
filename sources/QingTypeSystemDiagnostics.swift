@@ -15,6 +15,7 @@ enum QingTypeSystemDiagnostics {
     let catalog: [(String, String, [String])] = [
       ("TextEdit", "com.apple.TextEdit", ["/System/Applications/TextEdit.app"]),
       ("Safari", "com.apple.Safari", ["/Applications/Safari.app"]),
+      ("Chrome", "com.google.Chrome", ["/Applications/Google Chrome.app"]),
       ("Notes", "com.apple.Notes", ["/System/Applications/Notes.app"]),
       ("Terminal", "com.apple.Terminal", ["/System/Applications/Utilities/Terminal.app"]),
       ("QQ", "com.tencent.qq", ["/Applications/QQ.app"]),
@@ -67,8 +68,26 @@ enum QingTypeSystemDiagnostics {
     }
   }
 
-  static func stress(api: RimeApi_stdbool, cycles: Int, minimumSeconds: Double = 0) -> Bool {
-    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("qingtype-stress-\(UUID())")
+  private static func memoryReading() throws -> [String: Int] {
+    var usage = rusage_info_v4()
+    let result = withUnsafeMutablePointer(to: &usage) { pointer in
+      pointer.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+        proc_pid_rusage(getpid(), RUSAGE_INFO_V4, $0)
+      }
+    }
+    var peak = rusage()
+    guard result == 0, getrusage(RUSAGE_SELF, &peak) == 0, usage.ri_resident_size > 0, usage.ri_phys_footprint > 0 else {
+      throw SettingsError.invalid("压力测试无法确认进程内存，未生成成功结果。")
+    }
+    return ["residentKB": Int(usage.ri_resident_size / 1024), "footprintKB": Int(usage.ri_phys_footprint / 1024),
+            "processPeakResidentKB": Int(peak.ru_maxrss / 1024),
+            "processPeakFootprintKB": Int(usage.ri_lifetime_max_phys_footprint / 1024)]
+  }
+
+  static func stress(api: RimeApi_stdbool, cycles: Int, minimumSeconds: Double,
+                     profile: QingTypeEngineBenchmark, separateDeploy: Bool, corpus: URL?) throws {
+    let id = UUID()
+    let directory = QingTypeEngineBenchmark.directory(id)
     var initialized = false
     var session: RimeSessionId = 0
     defer {
@@ -77,14 +96,20 @@ enum QingTypeSystemDiagnostics {
       try? FileManager.default.removeItem(at: directory)
     }
     do {
-      var settings = QingTypeSettings(); settings.learningEnabled = false; settings.pageSize = 7
-      try settings.save(to: directory)
-      guard try QingTypeMaintenance.deploy(api: api, directory: directory).success else { throw SettingsError.invalid("压力测试初始化失败。") }
+      var stages = ["start": try memoryReading()]
+      try autoreleasepool {
+        if separateDeploy { try profile.prepareInWorker(id: id) }
+        else { try profile.prepare(api: api, id: id) }
+      }
+      let settings = try QingTypeSettings.load(from: directory)
+      stages["afterDeploy"] = try memoryReading()
       QingTypeLearningDiagnostics.initialize(api: api, directory: directory); initialized = true
       session = api.create_session()
       guard session != 0, api.select_schema(session, settings.schema) else { throw SettingsError.invalid("压力测试无法创建输入会话。") }
+      stages["session"] = try memoryReading()
       let app = NSApplication.shared; app.setActivationPolicy(.accessory)
       let presenter = QingTypeCandidatePresenter(showsWindow: false)
+      stages["presenter"] = try memoryReading()
       let words = ["nihao", "xuexi", "zhongguo", "jisuanji", "wojintianxuexijisuanjiwangluo"]
       var times: [Double] = []
       var totalMS = 0.0, measuredCycles = 0
@@ -94,23 +119,24 @@ enum QingTypeSystemDiagnostics {
       presenter.onSelect = { index in
         if api.select_candidate(session, index) { selected = index }
       }
-      struct MemoryPoint {
-        var elapsedSeconds: Double
-        var measuredCycles: Int
-        var residentKB: Int
-      }
-      var memory: [MemoryPoint] = []
+      var memory: [[String: Any]] = []
       var memoryTruncated = false
       var started: UInt64?
-      var nextSample: Double = 1
+      // Retain coverage across the whole requested duration, including 24h.
+      let interval = max(1, ceil(minimumSeconds / 1000))
+      var nextSample = interval
+      var lastWallTime: Date?
+      var maximumGap = 0.0
       func elapsed() -> Double {
         started.map { Double(DispatchTime.now().uptimeNanoseconds - $0) / 1_000_000_000 } ?? 0
       }
       func sampleMemory() throws {
-        guard let rss = autoreleasepool(invoking: { residentKB(getpid()) }), rss > 0 else {
-          throw SettingsError.invalid("压力测试无法确认进程内存，未生成成功结果。")
-        }
-        let point = MemoryPoint(elapsedSeconds: elapsed(), measuredCycles: measuredCycles, residentKB: rss)
+        var point: [String: Any] = try memoryReading()
+        point["elapsedSeconds"] = elapsed()
+        point["measuredCycles"] = measuredCycles
+        let now = Date()
+        if let lastWallTime { maximumGap = max(maximumGap, now.timeIntervalSince(lastWallTime)) }
+        lastWallTime = now
         if memory.count < 1024 { memory.append(point) }
         else { memory[memory.count - 1] = point; memoryTruncated = true }
       }
@@ -203,17 +229,22 @@ enum QingTypeSystemDiagnostics {
             }
           }
         }
-        if index == 99 { started = DispatchTime.now().uptimeNanoseconds; try sampleMemory() }
-        if index >= 100, elapsed() >= nextSample { try sampleMemory(); nextSample = elapsed() + 1 }
+        if index == 99 {
+          try profile.verifyModel(settings: settings, directory: directory)
+          started = DispatchTime.now().uptimeNanoseconds
+          try sampleMemory()
+        }
+        if index >= 100, elapsed() >= nextSample { try sampleMemory(); nextSample = elapsed() + interval }
         index += 1
         if index > 100, minimumSeconds > 0 { Thread.sleep(forTimeInterval: 0.01) }
       }
       presenter.hide()
       try sampleMemory()
       let sorted = times.sorted()
-      let report: [String: Any] = ["format": "org.qingtype.engine-stress", "formatVersion": 2, "workloadVersion": 3,
+      var report: [String: Any] = ["format": "org.qingtype.engine-stress", "formatVersion": 2, "workloadVersion": 3,
         "cycles": measuredCycles, "requestedCycles": cycles, "minimumSeconds": minimumSeconds, "elapsedSeconds": elapsed(),
-        "dataIsolated": true, "hostKeyboardEvents": false, "optionalModelLoaded": false,
+        "dataIsolated": true, "hostKeyboardEvents": false, "optionalModelLoaded": settings.activeModel != nil,
+        "profile": profile.rawValue, "schema": settings.schema, "separateDeploy": separateDeploy,
         "realApplicationInputVerified": false, "candidateButtonsCreated": presenter.window.createdCellCount,
         "verifiedCommits": verifiedCommits, "editedCompositions": editedCompositions, "cancelledCompositions": cancelledCompositions,
         "offscreenLatency": ["typing": typing.summary, "longTyping": longTyping.summary,
@@ -221,13 +252,14 @@ enum QingTypeSystemDiagnostics {
         "averageEngineAndLayoutMS": totalMS / Double(measuredCycles),
         "p95EngineAndLayoutMS": sorted[min(sorted.count - 1, Int(Double(sorted.count) * 0.95))],
         "latencySampleCount": times.count, "latencySampling": "reservoir-up-to-8192",
-        "warmResidentKB": memory[0].residentKB, "finalResidentKB": memory.last!.residentKB,
-        "memorySamplesTruncated": memoryTruncated,
-        "memorySamples": memory.map { point -> [String: Any] in
-          ["elapsedSeconds": point.elapsedSeconds, "measuredCycles": point.measuredCycles, "residentKB": point.residentKB]
-        }]
+        "warmResidentKB": memory[0]["residentKB"]!, "finalResidentKB": memory.last!["residentKB"]!,
+        "memoryStages": stages, "memorySampleIntervalSeconds": interval, "maximumWallGapSeconds": maximumGap,
+        "memorySamplesTruncated": memoryTruncated, "memorySamples": memory]
+      if let model = settings.activeModel { report["modelSHA256"] = model.sha256 }
+      if let corpus {
+        report["quality"] = try QingTypeInputQuality.evaluate(api: api, schema: settings.schema, corpus: corpus)
+      }
       print(String(decoding: try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]), as: UTF8.self))
-      return true
-    } catch { fputs("\(error.localizedDescription)\n", stderr); exit(1) }
+    }
   }
 }

@@ -107,7 +107,7 @@ extension SettingsModel {
         updated.models.removeAll { $0.id == model.id }
         updated.models.append(model)
         updated.activeModelID = model.id
-        let report = try await DeploymentService.apply(updated)
+        let report = try await DeploymentService.apply(updated, replacing: original)
         settings = updated; saved = updated; deployment = report
         refreshModelFileStates()
         for old in superseded where !updated.models.contains(where: { $0.id == old.id }) {

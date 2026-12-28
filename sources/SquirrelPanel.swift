@@ -38,6 +38,7 @@ final class SquirrelPanel: NSPanel {
     self.view = SquirrelView(frame: position)
     self.back = NSVisualEffectView()
     super.init(contentRect: position, styleMask: .nonactivatingPanel, backing: .buffered, defer: true)
+    self.canHide = false
     self.level = .init(Int(CGShieldingWindowLevel()))
     self.hasShadow = true
     self.isOpaque = false
@@ -456,6 +457,7 @@ private extension SquirrelPanel {
     }
     alphaValue = theme.alpha
     invalidateShadow()
+    if NSApp.isHidden { NSApp.unhideWithoutActivation() }
     orderFront(nil)
     // voila!
   }

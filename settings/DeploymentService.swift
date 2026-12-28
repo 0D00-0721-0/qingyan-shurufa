@@ -25,9 +25,9 @@ enum DeploymentService {
   /// Starts the installed input service in the background. Failure is not fatal:
   /// macOS starts the service on demand and the install has already committed.
   static func startInputMethod(at url: URL) {
-    let config = NSWorkspace.OpenConfiguration()
-    config.activates = false
-    NSWorkspace.shared.openApplication(at: url, configuration: config, completionHandler: nil)
+    NSWorkspace.shared.openApplication(at: url, configuration: QingTypeInputService.launchConfiguration()) { _, error in
+      if let error { NSLog("QingType service launch failed: %@", error.localizedDescription) }
+    }
   }
 
   static func inputMethodURL() -> URL {
@@ -61,7 +61,7 @@ enum DeploymentService {
     updated.rimeIce = installation.asset
     if activate { updated.schema = "rime_ice" }
     do {
-      let report = try await QingTypeConfigurationApply.apply(updated, to: directory) {
+      let report = try await QingTypeConfigurationApply.apply(updated, to: directory, replacing: saved) {
         try await runWorker(appURL: inputMethodURL())
       }
       do {
@@ -90,7 +90,7 @@ enum DeploymentService {
   }
 
   @MainActor
-  static func apply(_ settings: QingTypeSettings) async throws -> QingTypeDeploymentReport {
+  static func apply(_ settings: QingTypeSettings, replacing saved: QingTypeSettings) async throws -> QingTypeDeploymentReport {
     let wasRunning = try await stopInputMethod()
     let appURL = inputMethodURL()
     var shouldRestart = true
@@ -98,7 +98,7 @@ enum DeploymentService {
       if shouldRestart && wasRunning { startInputMethod(at: appURL) }
     }
     do {
-      let report = try await QingTypeConfigurationApply.apply(settings, to: QingTypePaths.userDirectory) {
+      let report = try await QingTypeConfigurationApply.apply(settings, to: QingTypePaths.userDirectory, replacing: saved) {
         try await runWorker(appURL: appURL)
       }
       _ = try? QingTypeBackupRetention.prune(in: QingTypePaths.userDirectory.appendingPathComponent("backups"),

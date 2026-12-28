@@ -296,6 +296,7 @@ final class QingTypeInputController: IMKInputController {
     menu.addItem(wiki)
     menu.addItem(.separator())
     let folder = NSMenuItem(title: "打开配置文件夹…", action: #selector(openRimeFolder), keyEquivalent: "")
+    folder.toolTip = "手动修改 settings.json 不会即时生效。请重新打开清言设置，核对后点“保存并应用”。"
     folder.target = self
     menu.addItem(folder)
 

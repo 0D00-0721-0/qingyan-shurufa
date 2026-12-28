@@ -124,16 +124,15 @@ final class SettingsModel: ObservableObject {
 
   func save() {
     guard !busy, !loadFailed else { return }
-    let draft = settings
-    do { try draft.validate() }
-    catch { failed = true; message = error.localizedDescription; return }
+    let draft = settings, baseline = saved
     busy = true
     failed = false
     message = "正在编译词库并检查语言模型…"
     Task {
       defer { busy = false }
       do {
-        let report = try await DeploymentService.apply(draft)
+        try await Task.detached(priority: .userInitiated) { try draft.validate() }.value
+        let report = try await DeploymentService.apply(draft, replacing: baseline)
         saved = draft
         deployment = report
         message = report.message
@@ -141,7 +140,6 @@ final class SettingsModel: ObservableObject {
       } catch {
         failed = true
         message = error.localizedDescription
-        if let restored = try? QingTypeSettings.load() { saved = restored }
       }
     }
   }

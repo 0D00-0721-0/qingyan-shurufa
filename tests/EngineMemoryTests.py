@@ -1,4 +1,6 @@
+import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import unittest
@@ -9,7 +11,9 @@ class EngineMemoryTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        result = subprocess.run([str(cls.binary), '--engine-stress-test', '100', '--minimum-seconds', '0.3'],
+        cls.corpus = Path(__file__).parent / 'fixtures/input-quality-v1.tsv'
+        result = subprocess.run([str(cls.binary), '--engine-stress-test', '100', '--minimum-seconds', '0.3',
+                                 '--separate-deploy', '--quality-corpus', str(cls.corpus)],
                                 capture_output=True, text=True, timeout=90, check=True)
         cls.report = json.loads(result.stdout[result.stdout.index('{'):])
 
@@ -22,6 +26,43 @@ class EngineMemoryTests(unittest.TestCase):
         self.assertTrue(all(s['residentKB'] > 0 for s in r['memorySamples']))
         self.assertEqual(r['finalResidentKB'], r['memorySamples'][-1]['residentKB'])
         self.assertLess(r['finalResidentKB'] - r['warmResidentKB'], 64 * 1024)
+
+    def test_separate_deployment_and_physical_memory(self):
+        r = self.report
+        self.assertEqual(r['profile'], 'basic')
+        self.assertEqual(r['schema'], 'luna_pinyin_simp')
+        self.assertTrue(r['separateDeploy'])
+        self.assertNotIn('modelSHA256', r)
+        self.assertEqual(set(r['memoryStages']), {'start', 'afterDeploy', 'session', 'presenter'})
+        for point in list(r['memoryStages'].values()) + r['memorySamples']:
+            for key in ['residentKB', 'footprintKB', 'processPeakResidentKB', 'processPeakFootprintKB']:
+                self.assertGreater(point[key], 0)
+        self.assertGreater(r['maximumWallGapSeconds'], 0)
+
+    def test_quality_fixture_scores_exact_commits_without_learning(self):
+        scores = self.report['quality']
+        self.assertEqual(scores['corpusSHA256'], hashlib.sha256(self.corpus.read_bytes()).hexdigest())
+        self.assertEqual(scores['metric'], 'exact-whole-commit')
+        self.assertFalse(scores['learningEnabled'])
+        self.assertEqual(scores['count'], 50)
+        self.assertEqual(set(scores['groups']), {'common', 'sentence', 'term', 'mixed', 'typo'})
+        self.assertEqual(scores['groups']['common']['ranks'][0], 1)  # nihao
+        for group in scores['groups'].values():
+            ranks = group['ranks']
+            self.assertEqual(len(ranks), 10)
+            self.assertEqual(len(ranks), group['count'])
+            self.assertTrue(all(0 <= rank <= 5 for rank in ranks))
+            self.assertEqual(group['top1'], ranks.count(1))
+            self.assertEqual(group['top5'], len(ranks) - ranks.count(0))
+
+    def test_missing_optional_assets_never_fall_back_to_basic(self):
+        env = {k: v for k, v in os.environ.items() if not k.startswith('QINGTYPE_RIME_ICE_TEST_')}
+        for profile in ['ice', 'ice-model', 'unknown']:
+            with self.subTest(profile=profile):
+                result = subprocess.run([str(self.binary), '--engine-stress-test', '100', '--profile', profile],
+                                        env=env, capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn('org.qingtype.engine-stress', result.stdout)
 
     def test_workload_is_isolated_and_checks_commit_edit_and_cancel(self):
         r = self.report
@@ -55,7 +96,7 @@ class EngineMemoryTests(unittest.TestCase):
             self.assertLessEqual(sample['p95MS'], sample['p99MS'])
 
     def test_invalid_duration_is_rejected(self):
-        for duration in ['-1', 'nan', 'inf', '601', 'bad']:
+        for duration in ['-1', 'nan', 'inf', '86401', 'bad']:
             with self.subTest(duration=duration):
                 result = subprocess.run([str(self.binary), '--engine-stress-test', '100', '--minimum-seconds', duration],
                                         capture_output=True, text=True, timeout=10)

@@ -82,16 +82,42 @@ struct PersonalWordQueryState {
     let loweredText: String
     let normalizedPinyin: String
     let sortKey: String
+
+    init(_ word: PersonalWord) {
+      self.word = word
+      loweredText = word.text.lowercased()
+      normalizedPinyin = PersonalWord.normalizePinyin(word.pinyin)
+      sortKey = word.text.precomposedStringWithCanonicalMapping.trimmingCharacters(in: .whitespacesAndNewlines)
+        + "\0" + normalizedPinyin
+    }
+
+    func precedes(_ other: Self, by sort: PersonalWordSort) -> Bool {
+      if sort == .weight && word.weight != other.word.weight { return word.weight > other.word.weight }
+      let first = sort == .text ? word.text : word.pinyin
+      let second = sort == .text ? other.word.text : other.word.pinyin
+      if first != second {
+        let order = first.localizedStandardCompare(second)
+        if order != .orderedSame { return order == .orderedAscending }
+      }
+      return sortKey < other.sortKey
+    }
   }
 
   private var indexedSourceVersion: Int?
   private var indexedSort: PersonalWordSort?
   private var sortedIndex: [IndexedWord] = []
+  // Always index the full source, including rows hidden by the search filter.
+  private var sourceOffsets: [UUID: Int] = [:]
+  private var keyCounts: [String: Int] = [:]
   private var cachedQuery: String?
 
   private(set) var visibleWords: [PersonalWord] = []
-  private(set) var visibleIDs: Set<UUID> = []
-  private(set) var visibleByID: [UUID: PersonalWord] = [:]
+  private(set) var visibleRows: [UUID: Int] = [:]
+  private(set) var resultID = UUID()
+
+  func visibleWord(id: UUID) -> PersonalWord? {
+    visibleRows[id].map { visibleWords[$0] }
+  }
   private(set) var sortComputeCount = 0
   private(set) var filterComputeCount = 0
 
@@ -110,27 +136,21 @@ struct PersonalWordQueryState {
       if indexedSourceVersion == sourceVersion {
         entries = sortedIndex
       } else {
-        entries = try words.map { word in
+        sourceOffsets = Dictionary(minimumCapacity: words.count)
+        keyCounts = Dictionary(minimumCapacity: words.count)
+        entries = try words.enumerated().map { offset, word in
           try Task.checkCancellation()
-          let canonicalText = word.text.precomposedStringWithCanonicalMapping.trimmingCharacters(in: .whitespacesAndNewlines)
-          let normalizedPinyin = PersonalWord.normalizePinyin(word.pinyin)
-          return IndexedWord(
-            word: word,
-            loweredText: word.text.lowercased(),
-            normalizedPinyin: normalizedPinyin,
-            sortKey: canonicalText + "\0" + normalizedPinyin
-          )
+          let entry = IndexedWord(word)
+          sourceOffsets[word.id] = offset
+          keyCounts[entry.sortKey, default: 0] += 1
+          return entry
         }
       }
       var comparisons = 0
       sortedIndex = try entries.sorted { lhs, rhs in
         comparisons += 1
         if comparisons.isMultiple(of: 256) { try Task.checkCancellation() }
-        if sort == .weight && lhs.word.weight != rhs.word.weight { return lhs.word.weight > rhs.word.weight }
-        let first = sort == .text ? lhs.word.text : lhs.word.pinyin
-        let second = sort == .text ? rhs.word.text : rhs.word.pinyin
-        if first != second { return first.localizedStandardCompare(second) == .orderedAscending }
-        return lhs.sortKey < rhs.sortKey
+        return lhs.precedes(rhs, by: sort)
       }
       indexedSourceVersion = sourceVersion
       indexedSort = sort
@@ -142,26 +162,81 @@ struct PersonalWordQueryState {
     let normalizedPinyinQuery = loweredQuery.isEmpty ? "" : PersonalWord.normalizePinyin(loweredQuery)
 
     var matches: [PersonalWord] = []
-    var byID: [UUID: PersonalWord] = [:]
-    var ids = Set<UUID>()
+    var rows: [UUID: Int] = [:]
     if loweredQuery.isEmpty {
       matches.reserveCapacity(sortedIndex.count)
-      byID.reserveCapacity(sortedIndex.count)
-      ids.reserveCapacity(sortedIndex.count)
+      rows.reserveCapacity(sortedIndex.count)
     }
     for entry in sortedIndex {
       try Task.checkCancellation()
       guard loweredQuery.isEmpty || entry.loweredText.contains(loweredQuery) ||
               (!normalizedPinyinQuery.isEmpty && entry.normalizedPinyin.contains(normalizedPinyinQuery)) else { continue }
+      rows[entry.word.id] = matches.count
       matches.append(entry.word)
-      if ids.insert(entry.word.id).inserted { byID[entry.word.id] = entry.word }
     }
     visibleWords = matches
-    visibleIDs = ids
-    visibleByID = byID
+    visibleRows = rows
+    resultID = UUID()
     cachedQuery = query
     filterComputeCount += 1
     return true
+  }
+
+  /// Publish the edited source and its index together. Array copies and the
+  /// filter pass stay off the main actor, even for a full dictionary.
+  func upserting(_ word: PersonalWord, in words: [PersonalWord], for request: Request) async throws
+    -> (words: [PersonalWord], state: Self) {
+    try await QingTypePersonalDictionary.background {
+      let value = try word.normalized()
+      var next = self
+      if next.indexedSourceVersion != request.sourceVersion || next.indexedSort != request.sort {
+        try next.update(words: words, sourceVersion: request.sourceVersion, query: request.query, sort: request.sort)
+      }
+      guard next.sourceOffsets.count == words.count else {
+        throw SettingsError.invalid("词条标识重复，请先检查个人词库。")
+      }
+      let entry = IndexedWord(value)
+      let offset = next.sourceOffsets[value.id]
+      let previous = offset.map { IndexedWord(words[$0]) }
+      let allowed = previous?.sortKey == entry.sortKey ? 1 : 0
+      guard next.keyCounts[entry.sortKey, default: 0] <= allowed else {
+        throw SettingsError.invalid("已有相同词语和拼音的记录，请直接编辑那条记录。")
+      }
+      guard offset != nil || words.count < QingTypePersonalDictionary.maxEntries else {
+        throw SettingsError.invalid("个人词库最多支持 \(QingTypePersonalDictionary.maxEntries) 条。")
+      }
+      var updated = words
+      if let offset, let previous {
+        let position = next.insertionIndex(of: previous, sort: request.sort)
+        guard position < next.sortedIndex.count, next.sortedIndex[position].word.id == value.id else {
+          throw SettingsError.invalid("词库已变更，请重新选择要编辑的词条。")
+        }
+        next.sortedIndex.remove(at: position)
+        if next.keyCounts[previous.sortKey] == 1 { next.keyCounts.removeValue(forKey: previous.sortKey) }
+        else { next.keyCounts[previous.sortKey, default: 0] -= 1 }
+        updated[offset] = value
+      } else {
+        next.sourceOffsets[value.id] = words.count
+        updated.append(value)
+      }
+      next.keyCounts[entry.sortKey, default: 0] += 1
+      let position = next.insertionIndex(of: entry, sort: request.sort)
+      next.sortedIndex.insert(entry, at: position)
+      next.indexedSourceVersion = request.sourceVersion &+ 1
+      next.cachedQuery = nil
+      try next.update(words: updated, sourceVersion: request.sourceVersion &+ 1, query: request.query, sort: request.sort)
+      return (updated, next)
+    }
+  }
+
+  private func insertionIndex(of entry: IndexedWord, sort: PersonalWordSort) -> Int {
+    var lower = 0, upper = sortedIndex.count
+    while lower < upper {
+      let mid = lower + (upper - lower) / 2
+      if sortedIndex[mid].precedes(entry, by: sort) { lower = mid + 1 }
+      else { upper = mid }
+    }
+    return lower
   }
 }
 
@@ -311,18 +386,6 @@ enum QingTypePersonalDictionary {
 
   static func validate(_ words: [PersonalWord]) throws {
     _ = try normalizedAndValidated(words)
-  }
-
-  static func upsert(_ word: PersonalWord, in words: [PersonalWord]) throws -> [PersonalWord] {
-    let value = try word.normalized()
-    guard !words.contains(where: { $0.id != value.id && $0.key == value.key }) else {
-      throw SettingsError.invalid("已有相同词语和拼音的记录，请直接编辑那条记录。")
-    }
-    var result = words
-    if let index = result.firstIndex(where: { $0.id == value.id }) { result[index] = value }
-    else { result.append(value) }
-    try validate(result)
-    return result
   }
 
   static func dictionaryData(_ words: [PersonalWord]) throws -> Data {

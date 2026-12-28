@@ -1,10 +1,11 @@
 import Darwin
 import Foundation
+import SwiftUI
 import Yams
 
 @main
 struct PersonalDictionaryTests {
-  static func main() async throws {
+  @MainActor static func main() async throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("qingtype-personal-tests-\(UUID())")
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -40,15 +41,40 @@ struct PersonalDictionaryTests {
       try rejects({ _ = try word.normalized() }, "word validation")
     }
     let second = PersonalWord(text: "重行", pinyin: "chong xing")
-    var words = try QingTypePersonalDictionary.upsert(original, in: [])
-    words = try QingTypePersonalDictionary.upsert(second, in: words)
+    var editState = PersonalWordQueryState()
+    var words = [PersonalWord]()
+    var revision = 0
+    func submit(_ word: PersonalWord, query: String = "") async throws {
+      let request = PersonalWordQueryState.Request(sourceVersion: revision, query: query, sort: .weight)
+      (words, editState) = try await editState.upserting(word, in: words, for: request)
+      revision += 1
+    }
+    try await submit(original)
+    try await submit(second)
     var edited = original
     edited.weight = 7000
-    words = try QingTypePersonalDictionary.upsert(edited, in: words)
+    try await submit(edited, query: "重行")
     try expect(words.count == 2 && words[0].id == original.id && words[0].weight == 7000, "editing retains stable identity")
-    try rejects({ _ = try QingTypePersonalDictionary.upsert(.init(text: "绿洲", pinyin: "lv zhou"), in: words) }, "normalized duplicate")
-    let polyphone = try QingTypePersonalDictionary.upsert(.init(text: "重行", pinyin: "zhong hang"), in: words)
-    try expect(polyphone.count == 3, "same text with distinct pinyin remains valid")
+    try expect(editState.visibleWords == [second], "edited row remains hidden by the active search")
+    for invalid in [PersonalWord(text: " 绿洲", pinyin: "LÜ'ZHOU"),
+                    PersonalWord(id: second.id, text: "绿洲", pinyin: "lu: zhou"),
+                    PersonalWord(text: "错误", pinyin: "wrong1")] {
+      do {
+        try await submit(invalid, query: "重行")
+        throw SettingsError.invalid("FAIL: invalid edit accepted")
+      } catch let error as SettingsError {
+        try expect(!error.localizedDescription.hasPrefix("FAIL:") && revision == 3 && words == [edited, second],
+                   "reject invalid or filtered-out duplicate without publishing a partial change")
+      }
+    }
+    try await submit(.init(text: "重行", pinyin: "zhong hang"))
+    try expect(words.count == 3, "same text with distinct pinyin remains valid")
+    try await submit(.init(id: original.id, text: " 新词 ", pinyin: " XIN’CI ", weight: 5))
+    try await submit(original)
+    try await submit(.init(text: "新词", pinyin: "xin ci", weight: 9000))
+    try expect(editState.sortComputeCount == 1 && editState.visibleWords.first?.weight == 9000 &&
+               editState.visibleWord(id: original.id) == original && editState.visibleRows.count == 4,
+               "renames release the old key and reposition items without sorting the full dictionary again")
 
     let csv = "\u{feff}拼音,词语,词频\r\nlv zhou,绿洲,3000\r\nqing yan,清言,5000\r\nwrong1,错误,12\r\nqing yan,清言,9000\r\n\r\n# comment\r\n"
     let preview = try QingTypePersonalDictionary.preview(text: csv, format: .csv)
@@ -138,11 +164,27 @@ struct PersonalDictionaryTests {
     let backups = repeated.appendingPathComponent("backups")
     var edits = settings
     try edits.save(to: repeated)
+    var staleBaseline = settings
+    staleBaseline.fontSize += 1
+    for _ in 0..<2 {
+      do {
+        _ = try await QingTypeConfigurationApply.apply(draft, to: repeated, replacing: staleBaseline) {
+          deployCalls += 1
+          return deployment(true)
+        }
+        throw SettingsError.invalid("FAIL: replaced external edit")
+      } catch let error as SettingsError {
+        try expect(error.localizedDescription.contains("settings.json") && deployCalls == 0 &&
+                   (try QingTypeSettings.load(from: repeated)) == settings,
+                   "a stale settings window cannot overwrite a manual edit, even on retry")
+      }
+    }
     let historical = backups.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: historical, withIntermediateDirectories: true)
     for size in 17...26 {
       edits.fontSize = size
-      _ = try await QingTypeConfigurationApply.apply(edits, to: repeated) { deployment(true) }
+      let baseline = try QingTypeSettings.load(from: repeated)
+      _ = try await QingTypeConfigurationApply.apply(edits, to: repeated, replacing: baseline) { deployment(true) }
       _ = try QingTypeBackupRetention.prune(in: backups, prefixes: ["install-", "apply-"], keeping: 3)
     }
     let retained = try FileManager.default.contentsOfDirectory(at: backups, includingPropertiesForKeys: nil)
@@ -222,6 +264,51 @@ struct PersonalDictionaryTests {
         weight: 1000 + (i % 9000)
       )
     }
+    do {
+      let request = PersonalWordQueryState.Request(sourceVersion: 1, query: "", sort: .pinyin)
+      let full = try await PersonalWordQueryState().results(for: request, words: fullWords)
+      let start = DispatchTime.now().uptimeNanoseconds
+      var last = fullWords.last!
+      last.pinyin = "a"
+      let result = try await full.upserting(last, in: fullWords, for: request)
+      print("Full dictionary edit (ms): \(Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000)")
+      try expect(result.words.last == last && result.state.visibleWords.first == last &&
+                 result.state.sortComputeCount == 1 && !result.state.needsUpdate(sourceVersion: 2, query: "", sort: .pinyin),
+                 "at capacity the last word can move to the first visible row without rebuilding the index")
+      _ = NSApplication.shared.setActivationPolicy(.accessory)
+      let table = NSTableView()
+      let coordinator = PersonalWordTable.Coordinator()
+      table.dataSource = coordinator
+      table.delegate = coordinator
+      var selected = Set([last.id])
+      func show(_ state: PersonalWordQueryState) {
+        let snapshot = PersonalWordTable(words: state.visibleWords, rows: state.visibleRows, resultID: state.resultID,
+          selection: Binding(get: { selected }, set: { selected = $0 }))
+        coordinator.display(snapshot, in: table)
+      }
+      show(full)
+      try expect(table.numberOfRows == 100_000 && table.selectedRow == 99_999,
+                 "native table selects a full dictionary row by stable identity")
+      show(result.state)
+      try expect(table.selectedRow == 0 && selected == [last.id],
+                 "reloading after an edit moves selection without sending transient deselections")
+      table.allowsMultipleSelection = true
+      table.selectRowIndexes(IndexSet([1, 2]), byExtendingSelection: false)
+      try expect(selected == Set(result.state.visibleWords[1...2].map(\.id)),
+                 "native multi-selection maps to the current sorted words")
+      let filtered = try await result.state.results(for: .init(sourceVersion: 2, query: "99999", sort: .pinyin),
+                                                    words: result.words)
+      selected = selected.filter { filtered.visibleRows[$0] != nil }
+      show(filtered)
+      try expect(table.numberOfRows == 1 && table.selectedRow == -1 && selected.isEmpty,
+                 "filtering out selected rows cannot select a different word at a reused index")
+      do {
+        _ = try await full.upserting(original, in: fullWords, for: request)
+        throw SettingsError.invalid("FAIL: inserted beyond capacity")
+      } catch let error as SettingsError {
+        try expect(error.localizedDescription.contains("100000"), "insertion beyond capacity is rejected")
+      }
+    }
     let fullExported = try QingTypePersonalDictionary.export(fullWords, format: .csv)
     try expect(fullExported.count > 10 * 1024 * 1024 && fullExported.count <= QingTypePersonalDictionary.maxImportBytes,
                "legal full-capacity export exceeds the old 10 MB limit and stays within maxImportBytes")
@@ -281,8 +368,9 @@ struct PersonalDictionaryTests {
                queryState.sortComputeCount == 2 && queryState.filterComputeCount == 4 &&
                queryState.visibleWords.map(\.text) == ["清言", "Alpha词", "重行", "绿洲"],
                "changing sort re-sorts once with descending weight and pinyin tie-break")
-    try expect(queryState.visibleByID[sampleWords[1].id]?.text == "清言" &&
-               queryState.visibleIDs == Set(sampleWords.map(\.id)),
+    try expect(queryState.visibleWord(id: sampleWords[1].id)?.text == "清言" &&
+               Set(queryState.visibleRows.keys) == Set(sampleWords.map(\.id)) &&
+               queryState.visibleWords.enumerated().allSatisfy { queryState.visibleRows[$0.element.id] == $0.offset },
                "cached visible ID and lookup dictionary stay synchronized")
     let updatedWords = sampleWords + [try PersonalWord(text: "新词", pinyin: "xin ci", weight: 10000).normalized()]
     try expect(queryState.update(words: updatedWords, sourceVersion: 2, query: "", sort: .weight) &&

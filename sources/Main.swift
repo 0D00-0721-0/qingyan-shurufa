@@ -27,6 +27,13 @@ struct SquirrelApp {
         } catch { fputs("\(error.localizedDescription)\n", stderr); exit(1) }
         return true
       }
+      if CommandLine.arguments.dropFirst().first == "--prepare-engine-benchmark" {
+        guard CommandLine.arguments.count == 4, let id = UUID(uuidString: CommandLine.arguments[2]),
+              let profile = QingTypeEngineBenchmark(rawValue: CommandLine.arguments[3]) else { exit(1) }
+        do { try profile.prepare(api: rimeAPI, id: id) }
+        catch { fputs("\(error.localizedDescription)\n", stderr); exit(1) }
+        return true
+      }
       if let index = CommandLine.arguments.firstIndex(of: "--engine-stress-test") {
         let cycles = CommandLine.arguments.count > index + 1 ? Int(CommandLine.arguments[index + 1]) ?? 2000 : 2000
         guard (100...100000).contains(cycles) else { exit(1) }
@@ -34,12 +41,29 @@ struct SquirrelApp {
         if let durationIndex = CommandLine.arguments.firstIndex(of: "--minimum-seconds") {
           guard CommandLine.arguments.count > durationIndex + 1,
                 let value = Double(CommandLine.arguments[durationIndex + 1]), value.isFinite,
-                (0...600).contains(value) else {
-            fputs("压力测试持续时间须为 0–600 秒。\n", stderr); exit(1)
+                (0...86400).contains(value) else {
+            fputs("压力测试持续时间须为 0–86400 秒。\n", stderr); exit(1)
           }
           seconds = value
         }
-        return QingTypeSystemDiagnostics.stress(api: rimeAPI, cycles: cycles, minimumSeconds: seconds)
+        var profile = QingTypeEngineBenchmark.basic
+        var corpus: URL?
+        let args = CommandLine.arguments
+        if let i = args.firstIndex(of: "--profile") {
+          guard i + 1 < args.count, let value = QingTypeEngineBenchmark(rawValue: args[i + 1]) else {
+            fputs("测试方案须为 basic、ice 或 ice-model。\n", stderr); exit(1)
+          }
+          profile = value
+        }
+        if let i = args.firstIndex(of: "--quality-corpus") {
+          guard i + 1 < args.count else { exit(1) }
+          corpus = URL(fileURLWithPath: args[i + 1])
+        }
+        do {
+          try QingTypeSystemDiagnostics.stress(api: rimeAPI, cycles: cycles, minimumSeconds: seconds,
+            profile: profile, separateDeploy: args.contains("--separate-deploy"), corpus: corpus)
+        } catch { fputs("\(error.localizedDescription)\n", stderr); exit(1) }
+        return true
       }
       if let index = CommandLine.arguments.firstIndex(of: "--learning-restart-probe"), CommandLine.arguments.count > index + 2 {
         if !QingTypeLearningDiagnostics.probe(api: rimeAPI, directory: URL(fileURLWithPath: CommandLine.arguments[index + 1]), schema: CommandLine.arguments[index + 2]) { exit(1) }
@@ -310,6 +334,8 @@ Perform actions:
   --status                   report registration and runtime class status
   --build                    build all schemas in current directory
   --engine-smoke-test        test Rime in an isolated temporary directory
+  --engine-stress-test N     [--minimum-seconds S] [--profile basic|ice|ice-model]
+                             [--separate-deploy] [--quality-corpus samples.tsv]
   --preview [--capture path] show the actual candidate panel
 Install QingType:
   --install, --register-input-source    register input source

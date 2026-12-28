@@ -30,7 +30,7 @@ swiftc -parse-as-library -swift-version 5 shared/*.swift tests/RuntimeModelTests
 build/runtime-model-tests
 swiftc -parse-as-library -swift-version 5 shared/*.swift tests/ContentMemoryTests.swift "${yaml_flags[@]}" -o build/content-memory-tests
 QINGTYPE_MEMORY_REPORT="$PWD/build/content-memory-report.json" build/content-memory-tests
-swiftc -parse-as-library -swift-version 5 shared/*.swift tests/PersonalDictionaryTests.swift "${yaml_flags[@]}" -o build/personal-dictionary-tests
+swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos26.0 shared/*.swift settings/PersonalWordTable.swift tests/PersonalDictionaryTests.swift "${yaml_flags[@]}" -framework SwiftUI -framework AppKit -o build/personal-dictionary-tests
 build/personal-dictionary-tests
 swiftc -parse-as-library -swift-version 5 shared/*.swift tests/RimeIceTests.swift "${yaml_flags[@]}" -o build/rime-ice-tests
 build/rime-ice-tests
