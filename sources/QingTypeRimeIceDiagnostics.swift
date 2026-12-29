@@ -90,6 +90,10 @@ enum QingTypeRimeIceDiagnostics {
       for (code, expected) in [
         ("rustdaima", "Rust代码"), ("baocunpdf", "保存PDF"), ("chakanpdfhetong", "查看PDF合同"),
         ("gognzuo", "工作"), ("zhongwenn", "中文"), ("zhonfwen", "中文"), ("zhngwen", "中文"),
+        // A competing edit, legal syllables without a matching word, and a long omission.
+        ("jeshu", "结束"), ("cepiao", "车票"), ("hangjinglu", "长颈鹿"), ("ianjin", "天津"),
+        // Plausible insertions must not displace the original words or a short sentence.
+        ("jidian", "几点"), ("zijin", "资金"), ("tayaoqu", "他要去"),
         ("pdfhetong", "清言合同短语"), ("usbjiekou", "USB接口"), ("aihuahua", "爱画画"),
         ("nihaoa", "你好啊"), ("iphone", "iPhone")
       ] {
@@ -104,6 +108,9 @@ enum QingTypeRimeIceDiagnostics {
                    (api.get_input(session).map { String(cString: $0) } ?? "").isEmpty,
                    "Rime Ice commits the entire first candidate for \(code)")
       }
+      let ambiguous = candidates("bobao").prefix(5)
+      try expect(ambiguous.first?.text == "播报" && ambiguous.dropFirst().contains { $0.text == "宝宝" },
+                 "Rime Ice keeps an exact word ahead of a missing-key alternative in the first five")
       stop()
       api.initialize(nil); initialized = true; session = api.create_session()
       _ = api.select_schema(session, "rime_ice")

@@ -88,7 +88,7 @@ local function lookup(env, code, wordOnly)
   if not tr then return end
   for c in tr:iter() do
     if c._end ~= #code or (wordOnly and c.type ~= "phrase") then return end
-    if c.comment:gsub(" ", "") == code then return c.text, c.quality end
+    if c.comment:gsub(" ", "") == code then return c.text, c.quality, c.type end
     return
   end
 end
@@ -143,50 +143,131 @@ for row in ("qwertyuiop asdfghjkl zxcvbnm"):gmatch("%a+") do
   end
 end
 
-local function correction(env, code, valid)
-  local seen = {[code]=true}
-  local count, best, score, repeated = 0, nil, 0, false
-  local function try(variant, preference)
-    if count >= 12 or seen[variant] or spelling(variant) == 0 then return end
-    seen[variant] = true
-    count = count+1
-    local text, weight = lookup(env, variant, true)
-    if text and utf8.len(text) >= 2 and weight*preference > score then
-      repeated = preference > 1
-      best, score = text, weight*preference
-    end
+-- Long fragments usually have fewer possible repairs than a bare initial.
+-- Enumerate from longest to shortest, checking the untouched parts only once.
+local function omissions(code, visit)
+  local cache = {[""]=true}
+  local function complete(part)
+    if cache[part] == nil then cache[part] = spelling(part) > 0 end
+    return cache[part]
   end
-  for i=1,#code-1 do
-    local a,b = code:sub(i,i), code:sub(i+1,i+1)
-    if a == b then
-      try(code:sub(1,i)..code:sub(i+2), 1.1)
-    else
-      try(code:sub(1,i-1)..b..a..code:sub(i+2), 1)
-    end
-  end
-  if best or valid then return best, repeated end
-  for i=1,#code do
-    for key in neighbors[code:sub(i,i)]:gmatch(".") do
-      if count >= 12 then return best end
-      try(code:sub(1,i-1)..key..code:sub(i+1), 1)
-    end
-  end
-  if best or #code > 9 then return best end
-  for i=1,#code do
-    local left = code:sub(1,i-1)
-    if spelling(left) > 0 then
-      for j=i,math.min(i+4,#code) do
-        local options = missing[code:sub(i,j)]
-        if options and spelling(code:sub(j+1)) > 0 then
+  for width=math.min(5,#code),1,-1 do
+    for i=1,#code-width+1 do
+      local options = missing[code:sub(i,i+width-1)]
+      if options then
+        local left, right = code:sub(1,i-1), code:sub(i+width)
+        if complete(left) and complete(right) then
           for _,syllable in ipairs(options) do
-            if count >= 12 then return best end
-            try(left..syllable..code:sub(j+1), 1)
+            if not visit(left..syllable..right) then return end
           end
         end
       end
     end
   end
-  return best
+end
+
+local function bestOmissions(code, original, probe)
+  local top, second, topWeight, secondWeight = nil, nil, 0, 0
+  omissions(code, function(variant)
+    local text, weight, exhausted = probe(variant)
+    if text and text ~= original and text ~= top then
+      -- ScriptTranslator's exact match includes the matched length divided
+      -- by the actual input length. Remove the extra key's advantage when
+      -- comparing with same-length edits. Keep index order for near ties.
+      local frequency = math.max(1e-9, weight - #variant / #code)
+      if frequency > topWeight * 1.002 then
+        second, secondWeight = top, topWeight
+        top, topWeight = text, frequency
+      elseif frequency > secondWeight then
+        second, secondWeight = text, frequency
+      end
+    end
+    return not exhausted
+  end)
+  return top, topWeight, second
+end
+
+-- When the original already matches a word, leave z/zh, c/ch, s/sh and
+-- nasal-final pairs to the scheme's optional fuzzy rules. Block the whole
+-- spelling so a different syllable split cannot reintroduce the same pair.
+local function excludeFuzzyPairs(code, seen)
+  for i in code:gmatch("[zcs]()") do
+    seen[code:sub(1,i-1).."h"..code:sub(i)] = true
+  end
+  for i in code:gmatch("[aei]n()") do
+    seen[code:sub(1,i-1).."g"..code:sub(i)] = true
+  end
+end
+
+local function correction(env, code, valid, mixedText)
+  if syllables[code] then return end
+  local original, rawWeight, kind
+  if valid > 0 then original, rawWeight, kind = lookup(env, code) end
+  local exact = kind == "phrase"
+  -- Frequent native words need no additional probes. Less frequent
+  -- dictionary hits still outrank suggestions for missing letters.
+  if exact and rawWeight > 1.002 then return end
+  local seen = {[code]=true}
+  if exact then excludeFuzzyPairs(code, seen) end
+  local remaining = 12
+  local function probe(variant)
+    if remaining == 0 or seen[variant] then return nil, nil, remaining == 0 end
+    seen[variant] = true
+    remaining = remaining - 1
+    local text, weight = lookup(env, variant, true)
+    if text and utf8.len(text) < 2 then text = nil end
+    return text, weight, remaining == 0
+  end
+
+  local best, score, repeated = nil, 0, false
+  local function try(variant, preference)
+    if remaining == 0 or spelling(variant) == 0 then return end
+    local text, weight = probe(variant)
+    if text and weight*preference > score then
+      repeated = preference > 1
+      best, score = text, weight*preference
+    end
+  end
+  if (valid < 2 or code:find("([aeiou])%1")) and (not mixedText or code:find("(.)%1")) and
+      not exact then
+    for i=1,#code-1 do
+      local a,b = code:sub(i,i), code:sub(i+1,i+1)
+      if a == b then
+        try(code:sub(1,i)..code:sub(i+2), 1.1)
+      else
+        try(code:sub(1,i-1)..b..a..code:sub(i+2), 1)
+      end
+    end
+    if not best and valid == 0 then
+      for i=1,#code do
+        for key in neighbors[code:sub(i,i)]:gmatch(".") do
+          try(code:sub(1,i-1)..key..code:sub(i+1), 1)
+        end
+      end
+    end
+  end
+  -- Rime Ice uses 2.2 for ordinary exact matches and 99 for shortcuts.
+  if repeated then return best, 2.1 end
+  if mixedText then return end
+  if valid == 2 then best = nil end
+
+  local top, topWeight, second = bestOmissions(code, original, probe)
+  if best then
+    -- Only displace a swap/neighbor hit for a much stronger dictionary word.
+    if top and top ~= best and topWeight > math.max(0.0002, (score - 1) * 3) then
+      return top, 2.1, best
+    end
+    return best, 2.1, top ~= best and top or second
+  end
+  if not top or (valid > 0 and topWeight <= 0.0001) then return end
+  if exact then return top, 1.15, second end
+  -- Preserve longer sentences and everyday subject-led phrases even when
+  -- the dictionary only has the individual words, e.g. 他要去.
+  if valid == 2 and original and (utf8.len(original) >= 4 or
+      ("我你他她它您咱谁"):find(original:match(utf8.charpattern), 1, true)) then
+    return top, -0.1
+  end
+  return top, 2.1, second
 end
 
 local M = {}
@@ -200,21 +281,22 @@ function M.func(code, seg, env)
       or code ~= env.engine.context.input or code:find("[^a-z]") or latin[code] then return end
   local valid = spelling(code)
   local text = mixed(env, code, false)
-  local doubleVowel = code:find("([aeiou])%1")
-  -- Avoid overriding full pinyin. A doubled vowel may still parse (e.g.
-  -- kaao splits into ka ao), but a native dictionary match takes priority.
-  if #code <= 14 and (not text or code:find("(.)%1")) and
-      (valid < 2 or doubleVowel) and (valid == 0 or not lookup(env, code, true)) then
-    local fixed, repeated = correction(env, code, valid > 0)
-    if fixed and (repeated or (valid < 2 and not text)) and not englishWord(env, code) then
+  local english = (#code <= 14 or (not text and valid == 0)) and englishWord(env, code)
+  if #code <= 14 and not english then
+    local fixed, quality, alternative = correction(env, code, valid, text)
+    if fixed then
       local c = Candidate("qingtype_correction", 0, seg._end, fixed, "纠错")
-      -- Rime Ice assigns 2.2 to ordinary exact phrases and 99 to shortcuts.
-      c.quality = 2.1
+      c.quality = quality
       yield(c)
+      if alternative then
+        local other = Candidate("qingtype_correction", 0, seg._end, alternative, "纠错")
+        other.quality = math.min(quality, 0.8)
+        yield(other)
+      end
       if not text then return end
     end
   end
-  if not text and valid == 0 and #code >= 5 and not englishWord(env, code) then
+  if not text and valid == 0 and #code >= 5 and not english then
     text = mixed(env, code, true)
   end
   if text then

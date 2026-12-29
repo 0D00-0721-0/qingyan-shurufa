@@ -6,6 +6,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import input_quality as quality
+import omission_corpus
 
 
 class InputQualityTests(unittest.TestCase):
@@ -44,6 +45,26 @@ class InputQualityTests(unittest.TestCase):
         for invalid in ['nihao', 'nihaooo', 'ninhao', 'nihzo', 'hao']:
             with self.assertRaises(ValueError):
                 quality.typo_kind('nihao', invalid)
+
+    def test_supplementary_omissions(self):
+        rows = quality.cases()
+        typo_targets = [text for group, _, text in rows if group == 'typo']
+        original = {typo_targets[i] for i in quality.buckets(rows)['typo/omission']}
+        used = {code for _, code, _ in rows}
+        for suffix in ('v1', 'transfer'):
+            path = quality.CORPUS.with_name(f'input-quality-{suffix}.tsv')
+            used.update(row.split('\t')[1] for row in path.read_text(encoding='utf-8').splitlines()[1:])
+        samples = list(omission_corpus.samples())
+        self.assertEqual(len(samples), 1850)
+        self.assertEqual(sum(group == 'common' for group, *_ in samples), 850)
+        digest = hashlib.sha256(b'group\tinput\texpected\n')
+        for _, clean, typed, text in samples:
+            self.assertNotIn(text, original)
+            self.assertNotIn(typed, used)
+            used.add(typed)
+            self.assertEqual(quality.typo_kind(clean, typed), 'omission')
+            digest.update(f'typo\t{typed}\t{text}\n'.encode())
+        self.assertEqual(digest.hexdigest(), 'd3ecb01da74a7efff2488640a4657a756d938a5a2cdc683c5f01d19fbd77eca7')
 
     def test_transfer_examples_do_not_repeat_the_main_corpus(self):
         path = quality.CORPUS.with_name('input-quality-transfer.tsv')
