@@ -224,6 +224,22 @@ struct QingTypeSettings: Codable, Equatable {
       if let digest, let data, SHA256.hash(data: data) == digest { return true }
       return try QingTypeSettings.decode(data) == settings
     }
+
+    /// Recovery must still inspect the restored file if its parent task was
+    /// cancelled. Only preflight checks should honour caller cancellation.
+    func matchesFile(in directory: URL) async throws -> Bool {
+      try await Task.detached(priority: .userInitiated) {
+        try self.matches(QingTypeSettings.readJSON(from: directory))
+      }.value
+    }
+
+    func requireCurrent(in directory: URL = QingTypePaths.userDirectory,
+                        message: String = "设置已被其他程序修改，请重开清言后重试。") async throws {
+      try Task.checkCancellation()
+      let matches = try await matchesFile(in: directory)
+      try Task.checkCancellation()
+      guard matches else { throw SettingsError.invalid(message) }
+    }
   }
 
   static func ensureInitialConfiguration() throws {

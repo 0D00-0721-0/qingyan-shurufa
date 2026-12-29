@@ -189,14 +189,38 @@ struct PersonalDictionaryTests {
                    "the prepared save binds the original draft and file contents")
       }
       let json = target.appendingPathComponent("settings.json")
+      PersonalWord.normalizationCount.withLock { $0 = 0 }
+      try await baseline.requireCurrent(in: target)
+      let sameAfterRecovery = try await baseline.matchesFile(in: target)
+      try expect(sameAfterRecovery && PersonalWord.normalizationCount.withLock { $0 } == 0,
+                 "component preflight and recovery reuse unchanged settings without normalizing words")
       let reformatted = try JSONEncoder().encode(baseline.settings)
       try expect(try baseline.matches(reformatted), "a differently formatted but equivalent baseline still matches")
+      try reformatted.write(to: json, options: .atomic)
+      try await baseline.requireCurrent(in: target)
+      let cancelledCheck = Task {
+        withUnsafeCurrentTask { $0?.cancel() }
+        do {
+          try await baseline.requireCurrent(in: target)
+          return false
+        } catch is CancellationError {
+          return try await baseline.matchesFile(in: target)
+        }
+      }
+      let checkedRecovery = try await cancelledCheck.value
+      try expect(checkedRecovery, "cancelled preflight stops, but rollback can still verify equivalent settings")
       try rejects({ _ = try baseline.matches(Data("{".utf8)) }, "malformed baseline must not bypass the snapshot check")
       var external = baseline.settings
       external.personalWords[0].weight += 1
       let prepared = try QingTypeSettings.PreparedSave(draft)
       let externalData = try JSONEncoder().encode(external)
       try externalData.write(to: json, options: .atomic)
+      do {
+        try await baseline.requireCurrent(in: target, message: "external change")
+        throw SettingsError.invalid("FAIL: stale component installation accepted")
+      } catch let error as SettingsError {
+        try expect(error.localizedDescription == "external change", "component preflight rejects changed personal words")
+      }
       do {
         _ = try await QingTypeConfigurationApply.apply(prepared, to: target, replacing: baseline) {
           deployCalls += 1

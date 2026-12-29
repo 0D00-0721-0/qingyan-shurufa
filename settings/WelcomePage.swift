@@ -80,8 +80,7 @@ extension SettingsModel {
       defer { if let downloaded { try? FileManager.default.removeItem(at: downloaded.directory) } }
       do {
         let update = try await QingTypeWanxiang.checkUpdate(schema: original.schema, models: original.models, directory: QingTypePaths.userDirectory)
-        try Task.checkCancellation()
-        guard try QingTypeSettings.load() == original else { throw SettingsError.invalid("设置已被其他程序修改，请重开清言后重试。") }
+        try await baseline.requireCurrent()
         if update.installed != nil {
           message = "已安装的万象模型已是官方最新版本，无需下载。"
           return
@@ -93,7 +92,7 @@ extension SettingsModel {
         }
         try Task.checkCancellation()
         endTransfer(); message = "正在校验模型并启用…"
-        guard try QingTypeSettings.load() == original else { throw SettingsError.invalid("设置已被其他程序修改，请重开清言后重试。") }
+        try await baseline.requireCurrent()
         let file = downloaded!.file
         let expectedSHA256 = downloaded!.sha256
         var model = try await Task.detached { try QingTypeContent.importGrammar(from: file, into: QingTypePaths.userDirectory, expectedSHA256: expectedSHA256) }.value

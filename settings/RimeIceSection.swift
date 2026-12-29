@@ -17,7 +17,7 @@ extension SettingsModel {
 
   func checkRimeIceUpdate() {
     guard !busy, !loadFailed, inputReady else { return }
-    let original = saved
+    let baseline = savedSnapshot
     pendingRimeIceUpdate = nil
     busy = true; failed = false; canCancelDownload = true
     checkingComponentUpdate = true; transferProgress = nil
@@ -25,9 +25,8 @@ extension SettingsModel {
     componentTask = Task {
       defer { busy = false; checkingComponentUpdate = false; canCancelDownload = false; componentTask = nil }
       do {
-        let update = try await QingTypeRimeIceUpdates.check(installed: original.rimeIce, directory: QingTypePaths.userDirectory)
-        try Task.checkCancellation()
-        guard try QingTypeSettings.load() == original else { throw SettingsError.invalid("设置已被其他程序修改，请重开清言后重试。") }
+        let update = try await QingTypeRimeIceUpdates.check(installed: baseline.settings.rimeIce, directory: QingTypePaths.userDirectory)
+        try await baseline.requireCurrent()
         if update.upToDate {
           message = "雾凇已是最新版本（\(update.installedVersion ?? "已安装")），无需下载。"
         } else {
@@ -45,8 +44,7 @@ extension SettingsModel {
     guard !busy, !loadFailed, inputReady else { return }
     guard !isDirty else { failed = true; message = "请先保存当前更改，再安装雾凇。"; return }
     let baseline = savedSnapshot
-    let original = baseline.settings
-    let hadInstalled = original.rimeIce != nil
+    let hadInstalled = baseline.settings.rimeIce != nil
     guard folder != nil || update != nil || !hadInstalled else { return }
     pendingRimeIceUpdate = nil
     busy = true; failed = false
@@ -57,8 +55,9 @@ extension SettingsModel {
       var downloaded: RimeIceDownload?
       defer { if let downloaded { try? FileManager.default.removeItem(at: downloaded.directory) } }
       do {
-        guard try QingTypeSettings.load() == original else { throw SettingsError.invalid("设置已被其他程序修改，请重开清言后重试。") }
         if folder == nil {
+          // Local packages go straight to the locked preflight in installRimeIce.
+          try await baseline.requireCurrent()
           let package: QingTypeRimeIceUpdate
           if let update { package = update }
           else { package = try await QingTypeRimeIceUpdates.check(installed: nil, directory: QingTypePaths.userDirectory) }

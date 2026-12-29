@@ -45,7 +45,7 @@ enum DeploymentService {
     let directory = QingTypePaths.userDirectory
     let lock = try QingTypeInstallLock(destination: InstallationService.installedURL)
     defer { withExtendedLifetime(lock) {} }
-    guard try QingTypeSettings.load() == saved else { throw SettingsError.invalid("设置文件已被其他程序修改，请重开设置后再安装。") }
+    try await baseline.requireCurrent(in: directory, message: "设置文件已被其他程序修改，请重开设置后再安装。")
     let wasRunning = try await stopInputMethod()
     var restart = true
     defer {
@@ -82,7 +82,7 @@ enum DeploymentService {
       do {
         try QingTypeRimeIce.rollback(installation, in: directory)
         // A concurrent settings edit must never be silently reverted here.
-        guard try QingTypeSettings.load() == saved else { throw SettingsError.invalid("设置文件未恢复到安装前状态。") }
+        guard try await baseline.matchesFile(in: directory) else { throw SettingsError.invalid("设置文件未恢复到安装前状态。") }
         let recovery = try await runWorker(appURL: inputMethodURL())
         guard recovery.success else { throw SettingsError.invalid(recovery.message) }
         restart = true

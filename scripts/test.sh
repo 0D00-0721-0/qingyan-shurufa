@@ -23,6 +23,8 @@ swiftc -parse-as-library -swift-version 5 sources/InputSource.swift shared/*.swi
 build/input-source-query-tests
 swiftc -parse-as-library -swift-version 5 shared/*.swift tests/SettingsSafetyTests.swift "${yaml_flags[@]}" -o build/settings-tests
 build/settings-tests
+swiftc -parse-as-library -swift-version 5 -D QINGTYPE_SETTINGS_TESTS -target arm64-apple-macos26.0 shared/*.swift settings/*.swift tests/SettingsPerformanceTests.swift "${yaml_flags[@]}" -framework SwiftUI -framework AppKit -o build/settings-performance-tests
+build/settings-performance-tests
 swiftc -parse-as-library -swift-version 5 shared/*.swift tests/FuzzyPinyinTests.swift "${yaml_flags[@]}" -o build/fuzzy-pinyin-tests
 build/fuzzy-pinyin-tests
 swiftc -parse-as-library -swift-version 5 shared/*.swift tests/ContentTests.swift "${yaml_flags[@]}" -o build/content-tests

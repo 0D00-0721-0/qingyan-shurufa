@@ -116,7 +116,7 @@ extension SettingsModel {
     busy = true; failed = false; message = "正在安全管理学习数据…"
     Task {
       defer { busy = false; refreshLearningSummary() }
-      do { message = try await LearningService.run(action: action, source: source, saved: saved).message }
+      do { message = try await LearningService.run(action: action, source: source, saved: savedSnapshot).message }
       catch { failed = true; message = error.localizedDescription }
     }
   }

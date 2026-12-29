@@ -2,8 +2,8 @@ import AppKit
 
 enum LearningService {
   @MainActor
-  static func run(action: String, source: URL?, saved: QingTypeSettings) async throws -> QingTypeLearningResult {
-    guard try QingTypeSettings.load() == saved else { throw SettingsError.invalid("设置文件已改变，请重开设置后再操作。") }
+  static func run(action: String, source: URL?, saved: QingTypeSettings.Snapshot) async throws -> QingTypeLearningResult {
+    try await saved.requireCurrent(message: "设置文件已改变，请重开设置后再操作。")
     let appURL = DeploymentService.inputMethodURL()
     guard try QingTypeAppInstallation.version(at: appURL).compare("0.5.0", options: .numeric) != .orderedAscending else {
       throw SettingsError.invalid("请先在“开始使用”更新输入服务，再管理学习数据。")

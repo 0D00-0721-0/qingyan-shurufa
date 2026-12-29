@@ -3,7 +3,9 @@ import Carbon
 import SwiftUI
 import UniformTypeIdentifiers
 
+#if !QINGTYPE_SETTINGS_TESTS
 @main
+#endif
 struct QingTypeSettingsApp: App {
   @StateObject private var model = SettingsModel()
   var body: some Scene {
@@ -22,13 +24,15 @@ final class SettingsModel: ObservableObject {
   @Published var section: SettingsSection = .welcome
   @Published var settings = QingTypeSettings() {
     didSet {
-      if !Self.samePersonalWordsBuffer(settings.personalWords, oldValue.personalWords) {
-        personalWordsRevision &+= 1
-      }
+      let replaced = !Self.samePersonalWordsBuffer(settings.personalWords, oldValue.personalWords)
+      if replaced { personalWordsRevision &+= 1 }
+      refreshDirtyState(compareWords: replaced)
     }
   }
   private(set) var personalWordsRevision = 0
-  @Published var savedSnapshot = QingTypeSettings.Snapshot(QingTypeSettings())
+  @Published var savedSnapshot = QingTypeSettings.Snapshot(QingTypeSettings()) {
+    didSet { refreshDirtyState(compareWords: true) }
+  }
   var saved: QingTypeSettings { savedSnapshot.settings }
 
   func reloadSettings() throws {
@@ -41,11 +45,46 @@ final class SettingsModel: ObservableObject {
       rhs.withUnsafeBufferPointer { b in a.baseAddress == b.baseAddress }
     }
   }
+
+  private var optionsChanged = false
+  @Published private var wordsChanged = false
+  private var wordComparison: Task<Void, Never>?
+  private(set) var wordComparisonCount = 0
+  var isDirty: Bool { optionsChanged || wordsChanged }
+
+  private func refreshDirtyState(compareWords: Bool) {
+    // Compare all other settings only on mutation. Clearing the array in
+    // these value copies leaves both original word buffers untouched.
+    var draft = settings, baseline = saved
+    draft.personalWords = []
+    baseline.personalWords = []
+    optionsChanged = draft != baseline
+    guard compareWords else { return }
+
+    wordComparison?.cancel()
+    wordComparison = nil
+    let current = settings.personalWords, original = saved.personalWords
+    let needsComparison = !(current.isEmpty && original.isEmpty) && !Self.samePersonalWordsBuffer(current, original)
+    // Keep destructive actions blocked until an independent copy is known
+    // to equal the saved array, including after editing a word back.
+    if wordsChanged != needsComparison { wordsChanged = needsComparison }
+    guard needsComparison, current.count == original.count else { return }
+    wordComparisonCount += 1
+    wordComparison = Task { [weak self] in
+      guard let different = try? await QingTypePersonalDictionary.background({ current != original }),
+            !Task.isCancelled, let self else { return }
+      if self.wordsChanged != different { self.wordsChanged = different }
+      self.wordComparison = nil
+    }
+  }
   @Published var message: String?
   @Published var failed = false
   @Published var loadFailed = false
   @Published var busy = false
   @Published var deployment: QingTypeDeploymentReport?
+  private let deploymentFile: DeploymentSettingsFile
+  @Published private var deploymentFileHash: String?
+  private var deploymentObservers = 0
   @Published var installedVersion: String?
   @Published var installationStatus: QingTypeInstallationStatus?
   @Published var inputEnabled = false
@@ -75,6 +114,7 @@ final class SettingsModel: ObservableObject {
 
 
   init() {
+    deploymentFile = DeploymentSettingsFile()
     do {
       try reloadSettings()
       if let data = try? Data(contentsOf: QingTypePaths.userDirectory.appendingPathComponent("deployment.json")) {
@@ -90,7 +130,15 @@ final class SettingsModel: ObservableObject {
     } catch { failed = true; message = error.localizedDescription }
   }
 
-  var isDirty: Bool { settings != saved }
+  #if QINGTYPE_SETTINGS_TESTS
+  func waitForWordComparison() async { await wordComparison?.value }
+
+  init(testing snapshot: QingTypeSettings.Snapshot, deploymentFile: DeploymentSettingsFile) {
+    self.deploymentFile = deploymentFile
+    savedSnapshot = snapshot
+    settings = snapshot.settings
+  }
+  #endif
   func refreshRuntimeModelStatus() {
     runtimeModelWarning = QingTypeRuntimeModel.readStatus(in: QingTypePaths.userDirectory)?.message
   }
@@ -124,8 +172,22 @@ final class SettingsModel: ObservableObject {
     return installationStatus?.state != .installedOlderVersion && installedVersion.compare(current.number, options: .numeric) != .orderedAscending
   }
   var deploymentIsCurrent: Bool {
-    guard let deployment, !isDirty else { return false }
-    return (try? QingTypeContent.digest(of: QingTypePaths.userDirectory.appendingPathComponent("settings.json"))) == deployment.settingsHash
+    guard let deployment, !loadFailed, !isDirty else { return false }
+    return deploymentFileHash == deployment.settingsHash
+  }
+
+  func observeDeploymentFile() async {
+    guard deployment != nil else { return }
+    deploymentObservers += 1
+    defer {
+      deploymentObservers -= 1
+      // Never display a result from before an unobserved interval.
+      if deploymentObservers == 0, deploymentFileHash != nil { deploymentFileHash = nil }
+    }
+    await deploymentFile.observe { [weak self] hash in
+      guard !Task.isCancelled, let self, self.deploymentFileHash != hash else { return }
+      self.deploymentFileHash = hash
+    }
   }
 
   func save() {
@@ -444,6 +506,7 @@ struct SettingsView: View {
         }
       }.frame(maxWidth: .infinity, alignment: .leading).padding(10)
     }
+    .task(id: model.deployment?.settingsHash) { await model.observeDeploymentFile() }
   }
 
   private var phrasesPage: some View {
