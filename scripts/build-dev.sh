@@ -33,6 +33,8 @@ ditto "$runtime/SharedSupport" "$app/Contents/SharedSupport"
 find "$app/Contents/SharedSupport" -type f -name '*.gram' -delete
 cp data/qingtype/double_pinyin_flypy.schema.yaml "$app/Contents/SharedSupport/"
 cp data/qingtype/qingtype_double_pinyin.schema.yaml "$app/Contents/SharedSupport/"
+mkdir -p "$app/Contents/SharedSupport/lua"
+cp data/qingtype/qingtype_assist.lua "$app/Contents/SharedSupport/lua/"
 cp LICENSE.txt "$app/Contents/Resources/"
 cp THIRD_PARTY.md "$app/Contents/Resources/"
 cp librime/LICENSE "$app/Contents/Resources/librime-LICENSE.txt"

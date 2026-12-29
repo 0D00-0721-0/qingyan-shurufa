@@ -360,6 +360,16 @@ struct QingTypeSettings: Codable, Equatable {
       if schemaID == "rime_ice" {
         patch["translator/user_dict"] = "rime_ice"
         patch["radical_reverse_lookup/dictionary"] = QingTypeRimeIce.dictionaryName
+        // Probe full readings without opening a second learning database or
+        // recursively running the rest of the scheme's translators.
+        patch["engine/translators/@next"] = "lua_translator@*qingtype_assist"
+        patch["qingtype_lookup/dictionary"] = QingTypeRimeIce.dictionaryName
+        patch["qingtype_lookup/prism"] = prism
+        patch["qingtype_lookup/enable_user_dict"] = false
+        patch["qingtype_lookup/enable_completion"] = false
+        patch["qingtype_lookup/enable_word_completion"] = false
+        patch["qingtype_lookup/spelling_hints"] = 12
+        patch["qingtype_lookup/always_show_comments"] = true
       }
       if activeModel != nil {
         patch["grammar/collocation_prism"] = prism + ".prism"

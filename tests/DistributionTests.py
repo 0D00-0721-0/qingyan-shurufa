@@ -51,6 +51,7 @@ assert not list(app.rglob('settings.json')), 'Personal configuration must not be
 assert not list(app.rglob('rime_ice.schema.yaml')), 'Rime Ice is optional'
 for relative in ['Frameworks/librime.1.dylib', 'Frameworks/rime-plugins',
                  'SharedSupport/luna_pinyin.dict.yaml', 'SharedSupport/qingtype_double_pinyin.schema.yaml',
+                 'SharedSupport/lua/qingtype_assist.lua',
                  'Applications/QingType Settings.app', 'Resources/LICENSE.txt', 'Resources/THIRD_PARTY.md']:
     assert (payload / 'Contents' / relative).exists(), relative
 for binary in [app / 'Contents/MacOS/QingTypeSettings', payload / 'Contents/MacOS/QingType']:

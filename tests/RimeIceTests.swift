@@ -117,6 +117,15 @@ struct RimeIceTests {
     try expect(main.contains("qingtype_personal") && main.contains("cn_dicts/extra"), "personal and official tables are combined")
     let patch = String(decoding: generated["rime_ice.custom.yaml"]!, as: UTF8.self)
     try expect(patch.contains("translator/user_dict: rime_ice") && patch.contains("radical_reverse_lookup/dictionary: qingtype_ice_main"), "stable learning name and reverse lookup use the correct dictionaries")
+    try expect(patch.contains("lua_translator@*qingtype_assist") &&
+               patch.contains("qingtype_lookup/enable_user_dict: false") &&
+               patch.contains("qingtype_lookup/prism: qingtype_rime_ice"),
+               "Rime Ice assistance uses the full-pinyin prism without a second learning store")
+    for schema in settings.managedSchemaIDs where schema != "rime_ice" {
+      let other = String(decoding: generated[schema + ".custom.yaml"]!, as: UTF8.self)
+      try expect(!other.contains("qingtype_assist") && !other.contains("qingtype_lookup"),
+                 "Rime Ice assistance stays out of \(schema)")
+    }
     try settings.save(to: user)
     try expect(try QingTypeSettings.load(from: user) == settings, "scheme metadata and personal words survive reload")
     try manager.removeItem(at: user.appendingPathComponent("lua/date_translator.lua"))

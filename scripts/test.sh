@@ -69,6 +69,7 @@ else
   echo "SKIP: Rime Ice engine integration (fixture not supplied)"
 fi
 build/QingType.app/Contents/MacOS/QingType --candidate-ui-test
+python3 tests/InputQualityTests.py
 python3 tests/EngineMemoryTests.py
 build/QingType.app/Contents/MacOS/QingType --learning-engine-test
 python3 tests/InputSourceCacheTests.py

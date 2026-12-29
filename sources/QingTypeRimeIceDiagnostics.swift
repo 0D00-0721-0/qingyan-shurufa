@@ -23,7 +23,8 @@ enum QingTypeRimeIceDiagnostics {
       settings.pageSize = 7
       settings.useShift = false
       settings.personalWords = [.init(text: "清言星河样词", pinyin: "qing yan xing he yang ci", weight: 50000)]
-      settings.phrases = [.init(code: "qqing", text: "清言快捷短语")]
+      settings.phrases = [.init(code: "qqing", text: "清言快捷短语"),
+                          .init(code: "pdfhetong", text: "清言合同短语")]
       if let path = ProcessInfo.processInfo.environment["QINGTYPE_RIME_ICE_TEST_MODEL"] {
         let model = try QingTypeContent.importGrammar(from: URL(fileURLWithPath: path), into: directory)
         settings.models = [model]; settings.activeModelID = model.id
@@ -84,6 +85,25 @@ enum QingTypeRimeIceDiagnostics {
       try expect(dates.contains { $0.range(of: "^20[0-9]{2}-[0-9]{2}-[0-9]{2}$", options: .regularExpression) != nil }, "Lua date translator executes")
       try expect(candidates("nl").contains { $0.text.contains("年") && $0.text.contains("月") }, "Lua lunar translator loads its static database")
       try expect(candidates("qqing").contains { $0.text == "清言快捷短语" }, "existing quick phrases work with Rime Ice")
+      // Exercise complete first-choice commits, including collisions
+      // with a shortcut, a native mixed phrase and genuine full pinyin.
+      for (code, expected) in [
+        ("rustdaima", "Rust代码"), ("baocunpdf", "保存PDF"), ("chakanpdfhetong", "查看PDF合同"),
+        ("gognzuo", "工作"), ("zhongwenn", "中文"), ("zhonfwen", "中文"), ("zhngwen", "中文"),
+        ("pdfhetong", "清言合同短语"), ("usbjiekou", "USB接口"), ("aihuahua", "爱画画"),
+        ("nihaoa", "你好啊"), ("iphone", "iPhone")
+      ] {
+        let first = candidates(code).first
+        guard first?.text == expected, api.select_candidate(session, 0) else {
+          throw SettingsError.invalid("FAIL: Rime Ice first candidate for \(code) should be \(expected)")
+        }
+        var selected = RimeCommit.rimeStructInit()
+        let committed = api.get_commit(session, &selected)
+        defer { if committed { _ = api.free_commit(&selected) } }
+        try expect(committed && selected.text.map { String(cString: $0) } == expected &&
+                   (api.get_input(session).map { String(cString: $0) } ?? "").isEmpty,
+                   "Rime Ice commits the entire first candidate for \(code)")
+      }
       stop()
       api.initialize(nil); initialized = true; session = api.create_session()
       _ = api.select_schema(session, "rime_ice")
