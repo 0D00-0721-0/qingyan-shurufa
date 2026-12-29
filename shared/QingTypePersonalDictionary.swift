@@ -33,6 +33,9 @@ struct PersonalWord: Codable, Equatable, Identifiable {
   var key: String { text.precomposedStringWithCanonicalMapping.trimmingCharacters(in: .whitespacesAndNewlines) + "\0" + Self.normalizePinyin(pinyin) }
 
   func normalized() throws -> Self {
+    #if QINGTYPE_DICTIONARY_TESTS
+    Self.normalizationCount.withLock { $0 += 1 }
+    #endif
     var value = self
     value.text = text.precomposedStringWithCanonicalMapping.trimmingCharacters(in: .whitespacesAndNewlines)
     value.pinyin = Self.normalizePinyin(pinyin)
@@ -222,11 +225,54 @@ struct PersonalWordQueryState {
       next.keyCounts[entry.sortKey, default: 0] += 1
       let position = next.insertionIndex(of: entry, sort: request.sort)
       next.sortedIndex.insert(entry, at: position)
-      next.indexedSourceVersion = request.sourceVersion &+ 1
-      next.cachedQuery = nil
-      try next.update(words: updated, sourceVersion: request.sourceVersion &+ 1, query: request.query, sort: request.sort)
+      try next.refreshAfterEdit(updated, for: request)
       return (updated, next)
     }
+  }
+
+  /// The selection belongs to a specific filtered result. Preserve source
+  /// order and reuse the remaining sorted entries without normalizing again.
+  func removing(_ ids: Set<UUID>, in words: [PersonalWord], for request: Request) async throws
+    -> (words: [PersonalWord], state: Self) {
+    try await QingTypePersonalDictionary.background {
+      guard !self.needsUpdate(sourceVersion: request.sourceVersion, query: request.query, sort: request.sort),
+            self.sourceOffsets.count == words.count, !ids.isEmpty,
+            ids.allSatisfy({ self.visibleRows[$0] != nil }) else {
+        throw SettingsError.invalid("词库或选择已变更，请重新选择要删除的词条。")
+      }
+      let count = words.count - ids.count
+      var updated: [PersonalWord] = []
+      updated.reserveCapacity(count)
+      var next = self
+      next.sourceOffsets = Dictionary(minimumCapacity: count)
+      for (offset, word) in words.enumerated() {
+        try Task.checkCancellation()
+        guard self.sourceOffsets[word.id] == offset else {
+          throw SettingsError.invalid("词库已变更，请重新选择要删除的词条。")
+        }
+        if ids.contains(word.id) { continue }
+        next.sourceOffsets[word.id] = updated.count
+        updated.append(word)
+      }
+      next.keyCounts = Dictionary(minimumCapacity: count)
+      next.sortedIndex = []
+      next.sortedIndex.reserveCapacity(count)
+      for entry in self.sortedIndex {
+        try Task.checkCancellation()
+        if ids.contains(entry.word.id) { continue }
+        next.keyCounts[entry.sortKey, default: 0] += 1
+        next.sortedIndex.append(entry)
+      }
+      try next.refreshAfterEdit(updated, for: request)
+      return (updated, next)
+    }
+  }
+
+  private mutating func refreshAfterEdit(_ words: [PersonalWord], for request: Request) throws {
+    let revision = request.sourceVersion &+ 1
+    indexedSourceVersion = revision
+    cachedQuery = nil
+    try update(words: words, sourceVersion: revision, query: request.query, sort: request.sort)
   }
 
   private func insertionIndex(of entry: IndexedWord, sort: PersonalWordSort) -> Int {

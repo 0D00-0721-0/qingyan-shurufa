@@ -1,7 +1,12 @@
 import Darwin
 import Foundation
+import Synchronization
 import SwiftUI
 import Yams
+
+extension PersonalWord {
+  static let normalizationCount = Mutex(0)
+}
 
 @main
 struct PersonalDictionaryTests {
@@ -160,6 +165,58 @@ struct PersonalDictionaryTests {
     func deployment(_ success: Bool) -> QingTypeDeploymentReport {
       .init(success: success, settingsHash: "test", schema: "luna_pinyin_simp", dictionaryCount: 0, message: success ? "ok" : "simulated compile failure", logDirectory: root.path)
     }
+    do {
+      let target = root.appendingPathComponent("prepared")
+      try settings.save(to: target)
+      var baseline = try QingTypeSettings.Snapshot(from: target)
+      for size in [17, 18] {
+        var changed = baseline.settings
+        changed.fontSize = size
+        PersonalWord.normalizationCount.withLock { $0 = 0 }
+        let prepared = try await changed.prepareSave()
+        changed.personalWords.removeAll()
+        _ = try await QingTypeConfigurationApply.apply(prepared, to: target, replacing: baseline) {
+          try expect(try prepared.files.allSatisfy { try Data(contentsOf: target.appendingPathComponent($0.key)) == $0.value },
+                     "deployment sees precisely the validated files, independent of later draft edits")
+          return deployment(true)
+        }
+        #if QINGTYPE_DICTIONARY_TESTS
+        try expect(PersonalWord.normalizationCount.withLock { $0 } == settings.personalWords.count,
+                   "a font-only save normalizes every draft word once, including on the next save")
+        #endif
+        baseline = prepared.snapshot
+        try expect(baseline.settings.personalWords == settings.personalWords && baseline.settings.fontSize == size,
+                   "the prepared save binds the original draft and file contents")
+      }
+      let json = target.appendingPathComponent("settings.json")
+      let reformatted = try JSONEncoder().encode(baseline.settings)
+      try expect(try baseline.matches(reformatted), "a differently formatted but equivalent baseline still matches")
+      try rejects({ _ = try baseline.matches(Data("{".utf8)) }, "malformed baseline must not bypass the snapshot check")
+      var external = baseline.settings
+      external.personalWords[0].weight += 1
+      let prepared = try QingTypeSettings.PreparedSave(draft)
+      let externalData = try JSONEncoder().encode(external)
+      try externalData.write(to: json, options: .atomic)
+      do {
+        _ = try await QingTypeConfigurationApply.apply(prepared, to: target, replacing: baseline) {
+          deployCalls += 1
+          return deployment(true)
+        }
+        throw SettingsError.invalid("FAIL: stale prepared save accepted")
+      } catch let error as SettingsError {
+        try expect(error.localizedDescription.contains("settings.json") && deployCalls == 0 &&
+                   (try Data(contentsOf: json)) == externalData, "a personal word edited after preflight blocks the prepared save")
+      }
+      for invalid in [PersonalWord(text: " 绿洲 ", pinyin: "LÜ’ZHOU"), .init(id: original.id, text: "其他", pinyin: "qi ta"),
+                      .init(text: "错误", pinyin: "cuo4")] {
+        var bad = settings
+        bad.personalWords = [original, invalid]
+        try rejects({ _ = try QingTypeSettings.PreparedSave(bad) }, "invalid or duplicate records at save preflight")
+      }
+      var bad = settings
+      bad.fontSize = 99
+      try rejects({ _ = try QingTypeSettings.PreparedSave(bad) }, "non-dictionary options at save preflight")
+    }
     let repeated = root.appendingPathComponent("repeated")
     let backups = repeated.appendingPathComponent("backups")
     var edits = settings
@@ -296,6 +353,32 @@ struct PersonalDictionaryTests {
       table.selectRowIndexes(IndexSet([1, 2]), byExtendingSelection: false)
       try expect(selected == Set(result.state.visibleWords[1...2].map(\.id)),
                  "native multi-selection maps to the current sorted words")
+      let editedRequest = PersonalWordQueryState.Request(sourceVersion: 2, query: "", sort: .pinyin)
+      let batch = Set(result.state.visibleWords.prefix(50_000).map(\.id))
+      let deletionStart = DispatchTime.now().uptimeNanoseconds
+      let deletion = try await result.state.removing(batch, in: result.words, for: editedRequest)
+      print("Full dictionary batch delete (ms): \(Double(DispatchTime.now().uptimeNanoseconds - deletionStart) / 1_000_000)")
+      try expect(deletion.words.count == 50_000 && deletion.words == result.words.filter { !batch.contains($0.id) } &&
+                 deletion.state.visibleWords == Array(result.state.visibleWords.suffix(50_000)) &&
+                 deletion.state.sortComputeCount == result.state.sortComputeCount &&
+                 !deletion.state.needsUpdate(sourceVersion: 3, query: "", sort: .pinyin),
+                 "bulk deletion keeps source and sorted orders without rebuilding the full index")
+      selected = []
+      show(deletion.state)
+      try expect(table.numberOfRows == 50_000 && table.selectedRowIndexes.isEmpty,
+                 "the native table clears selection after a batch delete")
+      show(result.state)
+      try expect(table.numberOfRows == 100_000 && result.words.count == 100_000,
+                 "discarding a deletion leaves the original result intact")
+      let cancelled = Task {
+        try await result.state.removing(batch, in: result.words, for: editedRequest)
+      }
+      cancelled.cancel()
+      do {
+        _ = try await cancelled.value
+        throw SettingsError.invalid("cancelled deletion published a result")
+      } catch is CancellationError { checks += 1 }
+      table.selectRowIndexes(IndexSet([1, 2]), byExtendingSelection: false)
       let filtered = try await result.state.results(for: .init(sourceVersion: 2, query: "99999", sort: .pinyin),
                                                     words: result.words)
       selected = selected.filter { filtered.visibleRows[$0] != nil }
@@ -389,6 +472,40 @@ struct PersonalDictionaryTests {
     let latest = try await snapshot.results(for: .init(sourceVersion: 2, query: "lü", sort: .weight), words: updatedWords)
     try expect(latest.visibleWords.map(\.text) == ["绿洲"] && latest.sortComputeCount == snapshot.sortComputeCount,
                "the latest debounced request reuses the index and returns matching IDs only")
+    do {
+      let request = PersonalWordQueryState.Request(sourceVersion: 2, query: "lü", sort: .weight)
+      let first = updatedWords[0], hidden = updatedWords[1]
+      let stale = PersonalWordQueryState.Request(sourceVersion: 3, query: "lü", sort: .weight)
+      let invalidSelections: [(Set<UUID>, PersonalWordQueryState.Request)] = [
+        ([first.id], stale), ([first.id, hidden.id], request), ([UUID()], request), ([], request)
+      ]
+      for (ids, selectionRequest) in invalidSelections {
+        do {
+          _ = try await latest.removing(ids, in: updatedWords, for: selectionRequest)
+          throw SettingsError.invalid("FAIL: invalid selection accepted")
+        } catch let error as SettingsError {
+          try expect(!error.localizedDescription.hasPrefix("FAIL:") && latest.visibleWord(id: first.id) == first,
+                     "empty, stale, unknown or hidden selection never publishes a partial deletion")
+        }
+      }
+      let removed = try await latest.removing([first.id], in: updatedWords, for: request)
+      try expect(removed.words == Array(updatedWords.dropFirst()) && removed.state.visibleRows.isEmpty &&
+                 removed.state.visibleWords.isEmpty && !removed.state.needsUpdate(sourceVersion: 3, query: "lü", sort: .weight),
+                 "deleting a filtered result preserves hidden words and the current search")
+      let all = PersonalWordQueryState.Request(sourceVersion: 3, query: "", sort: .weight)
+      let reinserted = try await removed.state.upserting(first, in: removed.words, for: all)
+      try expect(reinserted.words.last == first && reinserted.state.visibleWord(id: first.id) == first,
+                 "deleted words release their identifier and duplicate key")
+      var edited = hidden
+      edited.weight += 1
+      let changed = try await removed.state.upserting(edited, in: removed.words, for: all)
+      try expect(changed.words.first == edited && changed.state.visibleRows.count == removed.words.count,
+                 "the first survivor is editable at its new source offset")
+      let cleared = try await changed.state.removing(Set(changed.words.map(\.id)), in: changed.words,
+        for: .init(sourceVersion: 4, query: "", sort: .weight))
+      try expect(cleared.words.isEmpty && cleared.state.visibleWords.isEmpty && cleared.state.visibleRows.isEmpty,
+                 "deleting all remaining records clears the index and visible table")
+    }
     let exported = try await QingTypePersonalDictionary.background {
       (Thread.isMainThread, try QingTypePersonalDictionary.export(sampleWords, format: .tsv))
     }

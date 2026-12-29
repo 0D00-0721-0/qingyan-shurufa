@@ -28,7 +28,13 @@ final class SettingsModel: ObservableObject {
     }
   }
   private(set) var personalWordsRevision = 0
-  @Published var saved = QingTypeSettings()
+  @Published var savedSnapshot = QingTypeSettings.Snapshot(QingTypeSettings())
+  var saved: QingTypeSettings { savedSnapshot.settings }
+
+  func reloadSettings() throws {
+    savedSnapshot = try .init(from: QingTypePaths.userDirectory)
+    settings = saved
+  }
 
   private static func samePersonalWordsBuffer(_ lhs: [PersonalWord], _ rhs: [PersonalWord]) -> Bool {
     lhs.count == rhs.count && lhs.withUnsafeBufferPointer { a in
@@ -70,7 +76,7 @@ final class SettingsModel: ObservableObject {
 
   init() {
     do {
-      settings = try .load(); saved = settings
+      try reloadSettings()
       if let data = try? Data(contentsOf: QingTypePaths.userDirectory.appendingPathComponent("deployment.json")) {
         deployment = try? JSONDecoder().decode(QingTypeDeploymentReport.self, from: data)
       }
@@ -124,18 +130,17 @@ final class SettingsModel: ObservableObject {
 
   func save() {
     guard !busy, !loadFailed else { return }
-    let draft = settings, baseline = saved
+    let draft = settings, baseline = savedSnapshot
     busy = true
     failed = false
     message = "正在编译词库并检查语言模型…"
     Task {
       defer { busy = false }
       do {
-        try await Task.detached(priority: .userInitiated) { try draft.validate() }.value
-        let report = try await DeploymentService.apply(draft, replacing: baseline)
-        saved = draft
-        deployment = report
-        message = report.message
+        let result = try await DeploymentService.apply(draft, replacing: baseline)
+        savedSnapshot = result.snapshot
+        deployment = result.report
+        message = result.report.message
         refreshModelFileStates()
       } catch {
         failed = true

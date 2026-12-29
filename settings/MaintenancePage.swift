@@ -203,7 +203,7 @@ extension SettingsModel {
       defer { busy = false; refreshInstallation() }
       do {
         deployment = try await ProgramMaintenanceService.finishUpdate()
-        settings = try .load(); saved = settings
+        try reloadSettings()
         message = "清言更新完成，原有设置与学习记录已保留。"
       } catch { failed = true; message = error.localizedDescription }
     }

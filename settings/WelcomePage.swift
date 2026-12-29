@@ -44,7 +44,7 @@ extension SettingsModel {
       defer { busy = false; refreshInstallation() }
       do {
         deployment = try await InstallationService.install(mode: .automatic)
-        settings = try .load(); saved = settings
+        try reloadSettings()
         inputEnabled = (try? await InstallationService.inputAvailable()) ?? false
         message = inputEnabled ? "清言已安装并启用，可以从系统输入菜单选择清言开始输入。" : "清言已安装。请打开键盘设置添加清言，再开始输入。"
       } catch { failed = true; message = error.localizedDescription }
@@ -59,7 +59,7 @@ extension SettingsModel {
       defer { busy = false; refreshInstallation() }
       do {
         deployment = try await InstallationService.install(mode: .reinstall)
-        settings = try .load(); saved = settings
+        try reloadSettings()
         inputEnabled = (try? await InstallationService.inputAvailable()) ?? false
         message = inputEnabled ? "清言输入法已重新安装并启用。" : "清言已重新安装。请打开键盘设置添加清言，再开始输入。"
       } catch { failed = true; message = error.localizedDescription }
@@ -69,7 +69,8 @@ extension SettingsModel {
   func checkWanxiangUpdate() {
     guard !busy, !loadFailed, inputReady else { return }
     guard !isDirty else { failed = true; message = "请先保存当前更改，再安装万象模型。"; return }
-    let original = saved
+    let baseline = savedSnapshot
+    let original = baseline.settings
     busy = true; failed = false; canCancelDownload = true
     checkingComponentUpdate = true
     transferProgress = nil; message = "正在检查万象模型更新…"
@@ -107,8 +108,8 @@ extension SettingsModel {
         updated.models.removeAll { $0.id == model.id }
         updated.models.append(model)
         updated.activeModelID = model.id
-        let report = try await DeploymentService.apply(updated, replacing: original)
-        settings = updated; saved = updated; deployment = report
+        let result = try await DeploymentService.apply(updated, replacing: baseline)
+        settings = updated; savedSnapshot = result.snapshot; deployment = result.report
         refreshModelFileStates()
         for old in superseded where !updated.models.contains(where: { $0.id == old.id }) {
           try? FileManager.default.removeItem(at: QingTypePaths.userDirectory.appendingPathComponent(old.language + ".gram"))

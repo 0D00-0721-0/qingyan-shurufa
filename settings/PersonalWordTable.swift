@@ -47,6 +47,7 @@ struct PersonalWordTable: NSViewRepresentable {
     private var resultID: UUID?
     private var words = [PersonalWord]()
     private var selection: Binding<Set<UUID>>?
+    private var displayedSelection = Set<UUID>()
     private var updating = false
 
     func display(_ snapshot: PersonalWordTable, in table: NSTableView) {
@@ -59,7 +60,12 @@ struct PersonalWordTable: NSViewRepresentable {
         words = snapshot.words
         table.reloadData()
       }
-      let selected = IndexSet(snapshot.selection.compactMap { snapshot.rows[$0] })
+      // AppKit already selected these rows. A busy-state refresh while a
+      // batch delete runs must not map tens of thousands of IDs back to rows.
+      let ids = snapshot.selection
+      guard changed || displayedSelection != ids else { return }
+      displayedSelection = ids
+      let selected = IndexSet(ids.compactMap { snapshot.rows[$0] })
       if table.selectedRowIndexes != selected {
         table.selectRowIndexes(selected, byExtendingSelection: false)
       }
@@ -71,6 +77,7 @@ struct PersonalWordTable: NSViewRepresentable {
     func tableViewSelectionDidChange(_ notification: Notification) {
       guard !updating, let table = notification.object as? NSTableView, let selection else { return }
       let ids = Set(table.selectedRowIndexes.compactMap { words.indices.contains($0) ? words[$0].id : nil })
+      displayedSelection = ids
       if selection.wrappedValue != ids { selection.wrappedValue = ids }
     }
 

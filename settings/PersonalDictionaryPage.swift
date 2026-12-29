@@ -47,10 +47,8 @@ struct PersonalDictionaryPage: View {
           Button("编辑", systemImage: "pencil") {
             if let selectedWord { editor = Edit(word: selectedWord, revision: model.personalWordsRevision) }
           }.disabled(pending || selectedWord == nil)
-          Button("删除", systemImage: "minus") {
-            model.settings.personalWords.removeAll { selection.contains($0.id) }
-            selection = []
-          }.disabled(pending || selection.isEmpty)
+          Button("删除", systemImage: "minus", action: deleteSelected)
+            .disabled(pending || selection.isEmpty)
           Spacer(minLength: 0)
           Button("导入…", systemImage: "square.and.arrow.down", action: chooseImport)
           Menu {
@@ -130,6 +128,32 @@ struct PersonalDictionaryPage: View {
 
   private func addWord() {
     editor = Edit(word: PersonalWord(text: "", pinyin: ""), revision: model.personalWordsRevision)
+  }
+
+  private func deleteSelected() {
+    guard !model.busy, !model.loadFailed, !selection.isEmpty else { return }
+    let requested = request, ids = selection, state = queryState
+    let words = model.settings.personalWords
+    model.busy = true
+    model.failed = false
+    model.message = "正在删除选中的 \(ids.count) 条词语…"
+    Task {
+      defer { model.busy = false }
+      do {
+        let result = try await state.removing(ids, in: words, for: requested)
+        try Task.checkCancellation()
+        guard request == requested, !model.loadFailed else {
+          throw SettingsError.invalid("词库已变更，请重新选择要删除的词条。")
+        }
+        model.settings.personalWords = result.words
+        queryState = result.state
+        selection = []
+        model.message = "已删除 \(ids.count) 条词语。点击“保存并应用”后生效。"
+      } catch {
+        model.failed = true
+        model.message = error.localizedDescription
+      }
+    }
   }
 
   private func chooseImport() {

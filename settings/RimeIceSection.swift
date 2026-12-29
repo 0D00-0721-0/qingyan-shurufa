@@ -44,7 +44,8 @@ extension SettingsModel {
   func installRimeIce(folder: URL? = nil, activate: Bool = false, update: QingTypeRimeIceUpdate? = nil) {
     guard !busy, !loadFailed, inputReady else { return }
     guard !isDirty else { failed = true; message = "请先保存当前更改，再安装雾凇。"; return }
-    let original = saved
+    let baseline = savedSnapshot
+    let original = baseline.settings
     let hadInstalled = original.rimeIce != nil
     guard folder != nil || update != nil || !hadInstalled else { return }
     pendingRimeIceUpdate = nil
@@ -71,14 +72,14 @@ extension SettingsModel {
         endTransfer()
         guard let root = folder ?? downloaded?.root else { throw SettingsError.invalid("找不到雾凇方案文件。") }
         message = "正在安装雾凇依赖并验证当前方案…"
-        let result = try await DeploymentService.installRimeIce(from: root, saved: original,
+        let result = try await DeploymentService.installRimeIce(from: root, replacing: baseline,
           provenance: downloaded?.provenance ?? "本地方案文件夹", sha256: downloaded?.sha256, activate: activate)
-        saved = result.settings
-        settings = result.settings
+        savedSnapshot = result.snapshot
+        settings = result.snapshot.settings
         deployment = result.report
         if let warning = result.backupWarning {
           failed = true; message = warning
-        } else if result.settings.schema == "rime_ice" {
+        } else if result.snapshot.settings.schema == "rime_ice" {
           message = hadInstalled ? "雾凇拼音已更新，正在使用。" : "雾凇拼音已安装并启用。"
         } else {
           message = hadInstalled ? "雾凇拼音已更新。选择“雾凇拼音”并保存应用即可使用。"

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Yams
 
@@ -182,11 +183,47 @@ struct QingTypeSettings: Codable, Equatable {
 
   static let managedHeader = "# Managed by QingType Settings.\n"
 
-  static func load(from directory: URL = QingTypePaths.userDirectory) throws -> Self {
+  private static func readJSON(from directory: URL) throws -> Data? {
     try QingTypePaths.checkDirectory(directory)
     let url = directory.appendingPathComponent("settings.json")
-    guard FileManager.default.fileExists(atPath: url.path) else { return Self() }
-    return try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
+    guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+    return try Data(contentsOf: url)
+  }
+
+  private static func decode(_ data: Data?) throws -> Self {
+    guard let data else { return Self() }
+    return try JSONDecoder().decode(Self.self, from: data)
+  }
+
+  static func load(from directory: URL = QingTypePaths.userDirectory) throws -> Self {
+    try decode(readJSON(from: directory))
+  }
+
+  /// Keep a fingerprint of the exact bytes read or generated, never a later
+  /// read of the path. A formatting-only edit still gets a semantic comparison.
+  struct Snapshot {
+    let settings: QingTypeSettings
+    private let digest: SHA256.Digest?
+
+    init(_ settings: QingTypeSettings) {
+      self.settings = settings
+      digest = nil
+    }
+
+    fileprivate init(_ settings: QingTypeSettings, json: Data?) {
+      self.settings = settings
+      digest = json.map { SHA256.hash(data: $0) }
+    }
+
+    init(from directory: URL) throws {
+      let data = try QingTypeSettings.readJSON(from: directory)
+      self.init(try QingTypeSettings.decode(data), json: data)
+    }
+
+    func matches(_ data: Data?) throws -> Bool {
+      if let digest, let data, SHA256.hash(data: data) == digest { return true }
+      return try QingTypeSettings.decode(data) == settings
+    }
   }
 
   static func ensureInitialConfiguration() throws {
@@ -201,6 +238,10 @@ struct QingTypeSettings: Codable, Equatable {
 
   func validate() throws {
     try QingTypePersonalDictionary.validate(personalWords)
+    try validateOptions()
+  }
+
+  private func validateOptions() throws {
     if let rimeIce { try QingTypeRimeIce.validate(rimeIce) }
     guard schema != "rime_ice" || rimeIce != nil else { throw SettingsError.invalid("请先安装完整雾凇方案，再选择雾凇拼音。") }
     guard managedSchemaIDs.contains(schema), QingTypeCandidateSettings(self).isValid else {
@@ -236,7 +277,9 @@ struct QingTypeSettings: Codable, Equatable {
   }
 
   func generatedFiles() throws -> [String: Data] {
-    try validate()
+    try validateOptions()
+    // dictionaryData validates every word and checks duplicate IDs and keys.
+    let personalDictionary = try QingTypePersonalDictionary.dictionaryData(personalWords)
     let shift = useShift ? "inline_ascii" : "noop"
     let defaults = """
     \(Self.managedHeader)patch:
@@ -280,7 +323,7 @@ struct QingTypeSettings: Codable, Equatable {
             "default.custom.yaml": Data(defaults.utf8),
             "squirrel.custom.yaml": Data(appearance.utf8),
             "custom_phrase.txt": Data(phraseText.utf8)]
-    files[QingTypePersonalDictionary.tableName + ".dict.yaml"] = try QingTypePersonalDictionary.dictionaryData(personalWords)
+    files[QingTypePersonalDictionary.tableName + ".dict.yaml"] = personalDictionary
     let personalTables = personalWords.isEmpty ? [] : [QingTypePersonalDictionary.tableName]
     let tables = personalTables + ["luna_pinyin"] + dictionaries.filter(\.enabled).flatMap(\.tables)
     let dictionary: [String: Any] = ["name": "qingtype_main", "version": "0.2", "sort": "by_weight",
@@ -327,12 +370,34 @@ struct QingTypeSettings: Codable, Equatable {
     }
   }
 
-  // All files are validated before writing. Restore previous contents if a write fails.
-  // Refuse to replace a manually maintained patch without the management header.
-  func save(to directory: URL = QingTypePaths.userDirectory,
-            transactionBackup: (([String: Data]) throws -> Void)? = nil) throws {
+  /// A draft and its validated output travel together through preflight,
+  /// the write and recovery. Callers cannot substitute arbitrary file names.
+  struct PreparedSave {
+    let snapshot: Snapshot
+    let files: [String: Data]
+
+    init(_ settings: QingTypeSettings) throws {
+      files = try settings.generatedFiles()
+      snapshot = Snapshot(settings, json: files["settings.json"])
+    }
+
+    func save(to directory: URL, transactionBackup: (([String: Data]) throws -> Void)? = nil) throws {
+      try snapshot.settings.write(files, to: directory, transactionBackup: transactionBackup)
+    }
+  }
+
+  func prepareSave() async throws -> PreparedSave {
+    try await QingTypePersonalDictionary.background { try PreparedSave(self) }
+  }
+
+  func save(to directory: URL = QingTypePaths.userDirectory) throws {
+    try PreparedSave(self).save(to: directory)
+  }
+
+  // Recheck ownership and required assets at write time, even after preflight.
+  private func write(_ files: [String: Data], to directory: URL,
+                     transactionBackup: (([String: Data]) throws -> Void)?) throws {
     try QingTypePaths.checkDirectory(directory)
-    let files = try generatedFiles()
     let manager = FileManager.default
     try manager.createDirectory(at: directory, withIntermediateDirectories: true)
     var required: [String] = dictionaries.filter(\.enabled).flatMap(\.tables).map { $0 + ".dict.yaml" }

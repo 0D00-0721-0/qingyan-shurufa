@@ -38,7 +38,10 @@ enum DeploymentService {
   }
 
   @MainActor
-  static func installRimeIce(from source: URL, saved: QingTypeSettings, provenance: String, sha256: String?, activate: Bool = false) async throws -> (settings: QingTypeSettings, report: QingTypeDeploymentReport, backupWarning: String?) {
+  static func installRimeIce(from source: URL, replacing baseline: QingTypeSettings.Snapshot,
+                             provenance: String, sha256: String?, activate: Bool = false) async throws
+    -> (snapshot: QingTypeSettings.Snapshot, report: QingTypeDeploymentReport, backupWarning: String?) {
+    let saved = baseline.settings
     let directory = QingTypePaths.userDirectory
     let lock = try QingTypeInstallLock(destination: InstallationService.installedURL)
     defer { withExtendedLifetime(lock) {} }
@@ -61,16 +64,17 @@ enum DeploymentService {
     updated.rimeIce = installation.asset
     if activate { updated.schema = "rime_ice" }
     do {
-      let report = try await QingTypeConfigurationApply.apply(updated, to: directory, replacing: saved) {
+      let prepared = try await updated.prepareSave()
+      let report = try await QingTypeConfigurationApply.apply(prepared, to: directory, replacing: baseline) {
         try await runWorker(appURL: inputMethodURL())
       }
       do {
         try await Task.detached(priority: .utility) {
           try QingTypeRimeIce.retainRollbackPoint(installation, in: directory)
         }.value
-        return (updated, report, nil)
+        return (prepared.snapshot, report, nil)
       } catch {
-        return (updated, report, "雾凇已部署，但新回退备份校验失败，较早的备份仍保留。\(error.localizedDescription)")
+        return (prepared.snapshot, report, "雾凇已部署，但新回退备份校验失败，较早的备份仍保留。\(error.localizedDescription)")
       }
     } catch {
       let reason = error.localizedDescription
@@ -90,7 +94,10 @@ enum DeploymentService {
   }
 
   @MainActor
-  static func apply(_ settings: QingTypeSettings, replacing saved: QingTypeSettings) async throws -> QingTypeDeploymentReport {
+  static func apply(_ settings: QingTypeSettings, replacing saved: QingTypeSettings.Snapshot) async throws
+    -> (snapshot: QingTypeSettings.Snapshot, report: QingTypeDeploymentReport) {
+    // Finish validation and rendering off the UI actor before stopping input.
+    let prepared = try await settings.prepareSave()
     let wasRunning = try await stopInputMethod()
     let appURL = inputMethodURL()
     var shouldRestart = true
@@ -98,12 +105,12 @@ enum DeploymentService {
       if shouldRestart && wasRunning { startInputMethod(at: appURL) }
     }
     do {
-      let report = try await QingTypeConfigurationApply.apply(settings, to: QingTypePaths.userDirectory, replacing: saved) {
+      let report = try await QingTypeConfigurationApply.apply(prepared, to: QingTypePaths.userDirectory, replacing: saved) {
         try await runWorker(appURL: appURL)
       }
       _ = try? QingTypeBackupRetention.prune(in: QingTypePaths.userDirectory.appendingPathComponent("backups"),
                                              prefixes: ["install-", "apply-"], keeping: 3)
-      return report
+      return (prepared.snapshot, report)
     } catch {
       if let failure = error as? QingTypeApplyError { shouldRestart = failure.recoveryVerified }
       throw error

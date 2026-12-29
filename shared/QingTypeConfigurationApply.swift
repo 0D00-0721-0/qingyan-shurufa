@@ -17,7 +17,13 @@ struct QingTypeApplyError: LocalizedError {
 enum QingTypeConfigurationApply {
   static func apply(_ settings: QingTypeSettings, to directory: URL, replacing expected: QingTypeSettings? = nil,
                     deploy: () async throws -> QingTypeDeploymentReport) async throws -> QingTypeDeploymentReport {
-    let attempted = try settings.generatedFiles()
+    let prepared = try QingTypeSettings.PreparedSave(settings)
+    return try await apply(prepared, to: directory, replacing: expected.map(QingTypeSettings.Snapshot.init), deploy: deploy)
+  }
+
+  static func apply(_ prepared: QingTypeSettings.PreparedSave, to directory: URL, replacing expected: QingTypeSettings.Snapshot?,
+                    deploy: () async throws -> QingTypeDeploymentReport) async throws -> QingTypeDeploymentReport {
+    let attempted = prepared.files
     let manager = FileManager.default
     var previous: [String: Data]?
     let backup = directory.appendingPathComponent("backups/apply-\(UUID())", isDirectory: true)
@@ -26,14 +32,11 @@ enum QingTypeConfigurationApply {
     // fails, it restores partial writes itself and no deployment is attempted.
     var saved = false
     do {
-      try settings.save(to: directory) { snapshot in
+      try prepared.save(to: directory) { snapshot in
         // Check the exact pre-write snapshot, including edits made while the
         // settings window was open. A stale draft must never replace them.
-        if let expected {
-          let current = try snapshot["settings.json"].map { try JSONDecoder().decode(QingTypeSettings.self, from: $0) }
-          guard (current ?? QingTypeSettings()) == expected else {
-            throw SettingsError.invalid("settings.json 已在外部修改。请退出并重新打开清言设置，核对后点“保存并应用”。")
-          }
+        if let expected, try !expected.matches(snapshot["settings.json"]) {
+          throw SettingsError.invalid("settings.json 已在外部修改。请退出并重新打开清言设置，核对后点“保存并应用”。")
         }
         try manager.createDirectory(at: backup, withIntermediateDirectories: true)
         for (name, data) in snapshot { try data.write(to: backup.appendingPathComponent(name), options: .atomic) }
