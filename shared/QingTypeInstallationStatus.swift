@@ -40,7 +40,7 @@ enum QingTypeInstallationCheck {
     "Contents/SharedSupport/luna_pinyin.dict.yaml",
   ]
 
-  private static func bundleEntries(_ app: URL) throws -> [String: String] {
+  static func bundleEntries(_ app: URL) throws -> [String: String] {
     var enumerationError: Error?
     guard let iterator = FileManager.default.enumerator(at: app, includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey], errorHandler: { _, error in
       enumerationError = error

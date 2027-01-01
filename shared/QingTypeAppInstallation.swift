@@ -42,6 +42,7 @@ enum QingTypeAppInstallation {
                       lock: QingTypeInstallLock? = nil,
                       copy: (URL, URL) throws -> Void = { try FileManager.default.copyItem(at: $0, to: $1) },
                       validate: (URL) throws -> Void = { _ in },
+                      verifyArchive: (URL, URL) throws -> Void = { _, _ in },
                       rollback: (Bool) async throws -> Void = { _ in },
                       activate: () async throws -> Void) async throws {
     let manager = FileManager.default
@@ -73,10 +74,12 @@ enum QingTypeAppInstallation {
       try manager.createDirectory(at: backups, withIntermediateDirectories: true)
       let task = Process()
       task.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-      task.arguments = ["-c", "-k", "--keepParent", destination.path, backups.appendingPathComponent("QingType.zip").path]
+      let archive = backups.appendingPathComponent("QingType.zip")
+      task.arguments = ["-c", "-k", "--keepParent", destination.path, archive.path]
       task.standardOutput = FileHandle.nullDevice; task.standardError = FileHandle.nullDevice
       try task.run(); task.waitUntilExit()
       guard task.terminationStatus == 0 else { throw SettingsError.invalid("无法备份旧输入法，请检查可用空间后重试。") }
+      try verifyArchive(destination, archive)
     }
     var moved = false
     do {

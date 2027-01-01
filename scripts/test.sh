@@ -39,6 +39,8 @@ build/rime-ice-tests
 swiftc -parse-as-library -swift-version 5 shared/*.swift tests/SetupTests.swift "${yaml_flags[@]}" -o build/setup-tests
 build/setup-tests
 swiftc -parse-as-library -swift-version 5 shared/*.swift tests/InstallationTransactionTests.swift "${yaml_flags[@]}" -o build/installation-transaction-tests
+swiftc -parse-as-library -swift-version 5 shared/*.swift scripts/DevInstallBackup.swift tests/DevInstallBackupTests.swift "${yaml_flags[@]}" -o build/dev-install-backup-tests
+build/dev-install-backup-tests
 swiftc -parse-as-library -swift-version 5 shared/*.swift tests/InstallationStatusTests.swift "${yaml_flags[@]}" -o build/installation-status-tests
 build/installation-status-tests
 swiftc -parse-as-library -swift-version 5 shared/*.swift tests/MaintenanceRecoveryTests.swift "${yaml_flags[@]}" -o build/maintenance-recovery-tests
