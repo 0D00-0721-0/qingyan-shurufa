@@ -121,7 +121,32 @@ struct RimeIceTests {
                patch.contains("qingtype_lookup/enable_user_dict: false") &&
                patch.contains("qingtype_lookup/prism: qingtype_rime_ice"),
                "Rime Ice assistance uses the full-pinyin prism without a second learning store")
+    try expect(!patch.contains("max_homophones") && !patch.contains("penalty"),
+               "without a model the original Rime Ice ranking is preserved")
+    func modelPatch(_ hash: String, schema: String) throws -> [String: Any] {
+      var config = settings
+      config.models = [GrammarAsset(id: hash, name: "local", language: "qingtype_model_" + hash,
+                                    byteCount: 2048, sha256: hash)]
+      config.activeModelID = hash
+      let data = try config.generatedFiles()[schema + ".custom.yaml"]!
+      let yaml = try Yams.load(yaml: String(decoding: data, as: UTF8.self)) as! [String: Any]
+      return yaml["patch"] as! [String: Any]
+    }
+    let hash = QingTypeRimeIce.tunedWanxiangHansSHA256
+    let tuned = try modelPatch(hash, schema: "rime_ice")
+    try expect(tuned["translator/max_homophones"] as? Int == 4 &&
+               tuned["grammar/collocation_penalty"] as? Int == -24 &&
+               tuned["grammar/non_collocation_penalty"] as? Int == -10 &&
+               tuned["grammar/rear_penalty"] as? Int == -28 &&
+               tuned["translator/contextual_suggestions"] as? Bool == false &&
+               tuned["qingtype_lookup/max_homophones"] == nil, "verified LTS profile adjusts only sentence scoring")
+    let different = try modelPatch(String(repeating: "a", count: 64), schema: "rime_ice")
+    try expect(different["translator/max_homophones"] == nil && different["grammar/collocation_penalty"] == nil,
+               "unmeasured model versions use their default scoring")
     for schema in settings.managedSchemaIDs where schema != "rime_ice" {
+      let untuned = try modelPatch(hash, schema: schema)
+      try expect(untuned["translator/max_homophones"] == nil && untuned["grammar/collocation_penalty"] == nil,
+                 "Rime Ice scoring stays out of \(schema)")
       let other = String(decoding: generated[schema + ".custom.yaml"]!, as: UTF8.self)
       try expect(!other.contains("qingtype_assist") && !other.contains("qingtype_lookup"),
                  "Rime Ice assistance stays out of \(schema)")

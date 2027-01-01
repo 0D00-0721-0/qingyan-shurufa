@@ -370,6 +370,12 @@ struct QingTypeSettings: Codable, Equatable {
         patch["qingtype_lookup/enable_word_completion"] = false
         patch["qingtype_lookup/spelling_hints"] = 12
         patch["qingtype_lookup/always_show_comments"] = true
+        if activeModel?.sha256 == QingTypeRimeIce.tunedWanxiangHansSHA256 {
+          // Keep alternatives at each word boundary and reduce the advantage
+          // of incidental collocations. Leave the spelling probe unchanged.
+          patch["translator/max_homophones"] = 4
+          for (key, value) in QingTypeRimeIce.wanxiangPenalties { patch["grammar/" + key] = value }
+        }
       }
       if activeModel != nil {
         patch["grammar/collocation_prism"] = prism + ".prism"

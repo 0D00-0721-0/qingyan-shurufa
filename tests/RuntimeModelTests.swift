@@ -93,6 +93,26 @@ struct RuntimeModelTests {
     try expect(repaired.stagingDirectory == nil, "repaired model returns to normal startup")
     try QingTypeRuntimeModel.recordStatus(repaired.warning, in: root)
     try expect(QingTypeRuntimeModel.readStatus(in: root)?.message == nil, "successful startup clears the previous warning")
+    let ice = root.appendingPathComponent("build/rime_ice.schema.yaml")
+    let tuned = """
+    translator:
+      prism: qingtype_rime_ice
+      max_homophones: 4
+    grammar:
+      language: qingtype_model_\(QingTypeRimeIce.tunedWanxiangHansSHA256)
+      collocation_penalty: -24
+      non_collocation_penalty: -10
+      rear_penalty: -28
+    """
+    try tuned.write(to: ice, atomically: true, encoding: .utf8)
+    let mismatched = try QingTypeRuntimeModel.prepare(in: root)
+    guard let iceStage = mismatched.stagingDirectory else { throw SettingsError.invalid("a different Rime Ice model must be isolated") }
+    defer { try? fm.removeItem(at: iceStage.deletingLastPathComponent()) }
+    let iceFallback = try String(contentsOf: iceStage.appendingPathComponent(ice.lastPathComponent), encoding: .utf8)
+    try expect(!iceFallback.contains("max_homophones") && !iceFallback.contains("penalty") &&
+               iceFallback.contains("qingtype_rime_ice"), "fallback removes model-specific Rime Ice scoring")
+    try expect(try String(contentsOf: ice, encoding: .utf8) == tuned, "fallback preserves original Rime Ice cache")
+    try fm.removeItem(at: ice)
     let externalSchema = root.appendingPathComponent("external.schema.yaml")
     try "schema:\n  schema_id: external\ngrammar:\n  language: unverified\n".write(to: externalSchema, atomically: true, encoding: .utf8)
     let changedSource = try QingTypeRuntimeModel.prepare(in: root)

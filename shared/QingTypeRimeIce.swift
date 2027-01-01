@@ -34,6 +34,10 @@ struct RimeIceRecoveryError: LocalizedError {
 enum QingTypeRimeIce {
   static let manifestName = "scheme-packages/rime-ice.json"
   static let dictionaryName = "qingtype_ice_main"
+  // LTS is a mutable tag. Select the measured scoring profile by content,
+  // including for renamed local imports. File verification is independent.
+  static let tunedWanxiangHansSHA256 = "f524299e34277883f36068ec2cd036bac91d16656c39f66279c91408aa0a742b"
+  static let wanxiangPenalties = ["collocation_penalty": -24, "non_collocation_penalty": -10, "rear_penalty": -28]
   static let licensePath = "scheme-packages/rime-ice-LICENSE.txt"
   static let rollbackRecordName = "rollback.json"
   private static let schemas = ["rime_ice", "melt_eng", "radical_pinyin"]

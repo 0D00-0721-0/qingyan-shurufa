@@ -87,16 +87,27 @@ enum QingTypeRimeIceDiagnostics {
       try expect(candidates("qqing").contains { $0.text == "清言快捷短语" }, "existing quick phrases work with Rime Ice")
       // Exercise complete first-choice commits, including collisions
       // with a shortcut, a native mixed phrase and genuine full pinyin.
-      for (code, expected) in [
+      var commits = [
         ("rustdaima", "Rust代码"), ("baocunpdf", "保存PDF"), ("chakanpdfhetong", "查看PDF合同"),
         ("gognzuo", "工作"), ("zhongwenn", "中文"), ("zhonfwen", "中文"), ("zhngwen", "中文"),
         // A competing edit, legal syllables without a matching word, and a long omission.
         ("jeshu", "结束"), ("cepiao", "车票"), ("hangjinglu", "长颈鹿"), ("ianjin", "天津"),
+        // Legal syllables after a swap, plus competing swaps and omissions.
+        ("hunajing", "环境"), ("jinacha", "检查"), ("ranou", "然后"), ("baniaoshi", "半小时"),
+        ("miabaodian", "面包店"), ("zoune", "走呢"), ("zaijianne", "再见呢"),
         // Plausible insertions must not displace the original words or a short sentence.
         ("jidian", "几点"), ("zijin", "资金"), ("tayaoqu", "他要去"),
         ("pdfhetong", "清言合同短语"), ("usbjiekou", "USB接口"), ("aihuahua", "爱画画"),
         ("nihaoa", "你好啊"), ("iphone", "iPhone")
-      ] {
+      ]
+      if settings.activeModel?.sha256 == QingTypeRimeIce.tunedWanxiangHansSHA256 {
+        commits += [
+          ("jintianwanshanghaixuyaokanyibianketangbiji", "今天晚上还需要看一遍课堂笔记"),
+          ("wodasuanzhoumozaijiatingyinyue", "我打算周末在家听音乐"),
+          ("zhedaotihaiyoubiedejiefama", "这道题还有别的解法吗")
+        ]
+      }
+      for (code, expected) in commits {
         let first = candidates(code).first
         guard first?.text == expected, api.select_candidate(session, 0) else {
           throw SettingsError.invalid("FAIL: Rime Ice first candidate for \(code) should be \(expected)")
@@ -111,6 +122,12 @@ enum QingTypeRimeIceDiagnostics {
       let ambiguous = candidates("bobao").prefix(5)
       try expect(ambiguous.first?.text == "播报" && ambiguous.dropFirst().contains { $0.text == "宝宝" },
                  "Rime Ice keeps an exact word ahead of a missing-key alternative in the first five")
+      let homophones = candidates("ijngdian").prefix(5).map(\.text)
+      try expect(homophones.first == "经典" && homophones.contains("景点"),
+                 "a second full-word homophone is available for the same corrected spelling")
+      let ticket = candidates("chepiao").prefix(5).map(\.text)
+      try expect(ticket.first == "车票" && !ticket.contains("车皮薄"),
+                 "a weak insertion does not clutter a correctly typed word")
       stop()
       api.initialize(nil); initialized = true; session = api.create_session()
       _ = api.select_schema(session, "rime_ice")

@@ -86,11 +86,17 @@ end
 local function lookup(env, code, wordOnly)
   local tr = query(env.lookup, code)
   if not tr then return end
+  local text, quality
   for c in tr:iter() do
-    if c._end ~= #code or (wordOnly and c.type ~= "phrase") then return end
-    if c.comment:gsub(" ", "") == code then return c.text, c.quality, c.type end
-    return
+    if c._end ~= #code or (wordOnly and c.type ~= "phrase") or
+        c.comment:gsub(" ", "") ~= code then break end
+    if not wordOnly then return c.text, c.quality, c.type end
+    -- A repair can have two common words with the same pinyin. Reuse the
+    -- same translation and never take a partial match as the alternative.
+    if text then return text, quality, "phrase", c.text end
+    text, quality = c.text, c.quality
   end
+  return text, quality
 end
 
 local function englishWord(env, code)
@@ -209,32 +215,41 @@ local function correction(env, code, valid, mixedText)
   if exact and rawWeight > 1.002 then return end
   local seen = {[code]=true}
   if exact then excludeFuzzyPairs(code, seen) end
+  local alternatives = {}
   local remaining = 12
   local function probe(variant)
     if remaining == 0 or seen[variant] then return nil, nil, remaining == 0 end
     seen[variant] = true
     remaining = remaining - 1
-    local text, weight = lookup(env, variant, true)
+    local text, weight, _, other = lookup(env, variant, true)
     if text and utf8.len(text) < 2 then text = nil end
+    if text and other and other ~= text and other ~= original and utf8.len(other) >= 2 then
+      alternatives[text] = other
+    end
     return text, weight, remaining == 0
   end
 
+  local pronoun = original and ("我你他她它您咱谁"):find(original:match(utf8.charpattern), 1, true)
+  local protected = valid == 2 and original and (utf8.len(original) >= 4 or pronoun)
   local best, score, repeated = nil, 0, false
   local function try(variant, preference)
-    if remaining == 0 or spelling(variant) == 0 then return end
+    if remaining == 0 or spelling(variant) < (valid == 2 and 2 or 1) then return end
     local text, weight = probe(variant)
     if text and weight*preference > score then
       repeated = preference > 1
       best, score = text, weight*preference
     end
   end
-  if (valid < 2 or code:find("([aeiou])%1")) and (not mixedText or code:find("(.)%1")) and
-      not exact then
+  -- A swap can still spell legal syllables (hu na jing vs huan jing).
+  -- Avoid treating ordinary sentence boundaries as keyboard mistakes.
+  local particle = original and ("呢吗吧呀了"):find(original:match(utf8.charpattern.."$"), 1, true)
+  local checkSwap = valid < 2 or (not protected and not mixedText and not particle)
+  if not exact and (not mixedText or code:find("(.)%1")) then
     for i=1,#code-1 do
       local a,b = code:sub(i,i), code:sub(i+1,i+1)
       if a == b then
-        try(code:sub(1,i)..code:sub(i+2), 1.1)
-      else
+        if valid < 2 or a:find("[aeiou]") then try(code:sub(1,i)..code:sub(i+2), 1.1) end
+      elseif checkSwap then
         try(code:sub(1,i-1)..b..a..code:sub(i+2), 1)
       end
     end
@@ -247,27 +262,32 @@ local function correction(env, code, valid, mixedText)
     end
   end
   -- Rime Ice uses 2.2 for ordinary exact matches and 99 for shortcuts.
-  if repeated then return best, 2.1 end
+  if repeated then return best, 2.1, alternatives[best] end
   if mixedText then return end
-  if valid == 2 then best = nil end
 
+  -- For legal syllables allow up to two extra swap probes, so a swap
+  -- need not crowd out a missing key. At most 14 lookups in total.
+  if valid == 2 and checkSwap then remaining = math.min(12, remaining + 2) end
   local top, topWeight, second = bestOmissions(code, original, probe)
+  if best and valid == 2 and score <= 1.0001 then
+    if top and topWeight > 0.0001 then return top, 2.1, best end
+    return best, -0.1, top or alternatives[best]
+  end
   if best then
     -- Only displace a swap/neighbor hit for a much stronger dictionary word.
     if top and top ~= best and topWeight > math.max(0.0002, (score - 1) * 3) then
       return top, 2.1, best
     end
-    return best, 2.1, top ~= best and top or second
+    return best, 2.1, (top ~= best and top or second) or alternatives[best]
   end
-  if not top or (valid > 0 and topWeight <= 0.0001) then return end
+  if not top then return end
+  -- Do not fill the first page of native words and ordinary dialogue
+  -- with low-frequency insertions (e.g. 车票 -> 车皮薄).
+  if topWeight <= 0.0001 and (exact or (valid == 2 and (pronoun or particle))) then return end
   if exact then return top, 1.15, second end
-  -- Preserve longer sentences and everyday subject-led phrases even when
-  -- the dictionary only has the individual words, e.g. 他要去.
-  if valid == 2 and original and (utf8.len(original) >= 4 or
-      ("我你他她它您咱谁"):find(original:match(utf8.charpattern), 1, true)) then
-    return top, -0.1
-  end
-  return top, 2.1, second
+  -- Keep weak repairs behind valid native sentences, including 他要去.
+  if protected or (valid == 2 and topWeight <= 0.0001) then return top, -0.1 end
+  return top, 2.1, second or alternatives[top]
 end
 
 local M = {}

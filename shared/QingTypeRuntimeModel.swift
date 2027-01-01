@@ -144,6 +144,14 @@ enum QingTypeRuntimeModel {
           throw SettingsError.invalid("无法安全读取已编译输入方案。")
         }
         var grammar = schema["grammar"] as? [String: Any] ?? [:]
+        if file.lastPathComponent == "rime_ice.schema.yaml",
+           grammar["language"] as? String == "qingtype_model_" + QingTypeRimeIce.tunedWanxiangHansSHA256,
+           var translator = schema["translator"] as? [String: Any],
+           translator["prism"] as? String == "qingtype_rime_ice" {
+          translator.removeValue(forKey: "max_homophones")
+          schema["translator"] = translator
+          for key in QingTypeRimeIce.wanxiangPenalties.keys { grammar.removeValue(forKey: key) }
+        }
         grammar["language"] = ""
         grammar.removeValue(forKey: "collocation_prism")
         schema["grammar"] = grammar

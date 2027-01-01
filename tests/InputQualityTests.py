@@ -1,3 +1,4 @@
+from collections import Counter
 import hashlib
 from pathlib import Path
 import re
@@ -87,6 +88,31 @@ class InputQualityTests(unittest.TestCase):
         self.assertEqual(len(rows), 100)
         for error in ('transpose', 'repeat', 'omission', 'neighbor'):
             self.assertEqual(len(indices['typo/' + error]), 5)
+
+    def test_chinese_sentence_and_correction_cases(self):
+        path = quality.CORPUS.with_name('input-quality-chinese.tsv')
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(),
+                         '8481edb0405bdd72e884e576a2af642e8ed321e306517b8e0969961318b983c7')
+        used = {typed for _, _, typed, _ in omission_corpus.samples()}
+        for suffix in ('v1', 'v2', 'transfer'):
+            other = quality.CORPUS.with_name(f'input-quality-{suffix}.tsv')
+            used.update(row.split('\t')[1] for row in other.read_text(encoding='utf-8').splitlines()[1:])
+        lines = path.read_text(encoding='utf-8').splitlines()
+        self.assertEqual(lines[0], 'group\tinput\texpected')
+        rows = [line.split('\t') for line in lines[1:]]
+        self.assertEqual(Counter(group for group, _, _ in rows),
+                         {'common': 50, 'sentence': 80, 'term': 80, 'typo': 80})
+        clean = {text: code for group, code, text in rows if group == 'term'}
+        self.assertEqual(len(clean), 80)
+        edits = Counter()
+        for group, code, text in rows:
+            self.assertRegex(code, '^[a-z]{1,128}$')
+            self.assertRegex(text, '^[一-鿿]+$')
+            self.assertNotIn(code, used)
+            used.add(code)
+            if group == 'typo':
+                edits[quality.typo_kind(clean.pop(text), code)] += 1
+        self.assertEqual(edits, {'transpose': 20, 'repeat': 20, 'omission': 20, 'neighbor': 20})
 
     def test_invalid_reports_are_rejected(self):
         report = {'dataIsolated': True, 'quality': {
