@@ -1,6 +1,30 @@
 import Foundation
 
 enum QingTypeKeyboardInput {
+  // IMK may end the same composition twice. Rime also returns a non-nil
+  // pointer for an idle session. Inserting "" would replace the host selection.
+  static func finishComposition(api: RimeApi_stdbool, session: RimeSessionId) -> String? {
+    guard session != 0, let input = api.get_input(session), input.pointee != 0 else { return nil }
+    let raw = String(cString: input)
+    defer { api.clear_composition(session) }
+
+    var context = RimeContext_stdbool.rimeStructInit()
+    guard api.get_context(session, &context) else { return raw }
+    let partial = context.composition.sel_start > 0
+    _ = api.free_context(&context)
+    guard partial else { return raw }
+
+    // Like an ordinary Return, commit_raw_input keeps confirmed segments
+    // and the unconverted suffix. get_input alone loses every confirmed word.
+    let key = prepare(api: api, session: session, key: UInt32(XK_Return), modifiers: 0)
+    _ = api.process_key(session, Int32(key), 0)
+    var result = RimeCommit.rimeStructInit()
+    guard api.get_commit(session, &result) else { return raw }
+    defer { _ = api.free_commit(&result) }
+    guard let text = result.text, text.pointee != 0 else { return raw }
+    return String(cString: text)
+  }
+
   static func prepare(api: RimeApi_stdbool, session: RimeSessionId, key: UInt32, modifiers: UInt32) -> UInt32 {
     let passThrough = kReleaseMask.rawValue | kControlMask.rawValue | kAltMask.rawValue | kSuperMask.rawValue
     guard modifiers & passThrough == 0,
@@ -16,7 +40,26 @@ enum QingTypeKeyboardInput {
   }
 }
 
-struct QingTypePagingBindings {
+struct QingTypeKeyBindings {
+  private var digitPatterns = [NSRegularExpression]()
+
+  mutating func addDigitPattern(_ pattern: String) {
+    if let expression = try? NSRegularExpression(pattern: pattern) {
+      digitPatterns.append(expression)
+    }
+  }
+
+  // Match the prospective input, including edits in the middle. Only an
+  // entire matching code can take priority over a numbered candidate.
+  func acceptsDigit(_ digit: String, api: RimeApi_stdbool, session: RimeSessionId) -> Bool {
+    guard !digitPatterns.isEmpty, let input = api.get_input(session), input.pointee != 0 else { return false }
+    var code = String(cString: input)
+    guard let caret = QingTypeInputSafety.utf8Index(in: code, offset: api.get_caret_pos(session)) else { return false }
+    code.insert(contentsOf: digit, at: caret)
+    let range = NSRange(code.startIndex..., in: code)
+    return digitPatterns.contains { $0.firstMatch(in: code, options: .anchored, range: range)?.range == range }
+  }
+
   private struct Binding {
     let up: Bool
     let requiresPaging: Bool

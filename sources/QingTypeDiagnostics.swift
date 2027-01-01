@@ -634,9 +634,141 @@ enum QingTypeDiagnostics {
            detail: "measured=\(verticalPresenter.window.textMeasurementCount)")
     verticalPresenter.hide()
 
+    checkCandidateBoundaries { expect($0, $1) }
     print("PASS: \(passed.count) candidate placement and interaction checks")
     passed.forEach { print("PASS: \($0)") }
     return true
+  }
+
+  // Exercise combinations that a single Rime page or a stationary grid cannot cover.
+  private static func checkCandidateBoundaries(_ check: (Bool, String) -> Void) {
+    let screen = NSRect(x: 0, y: 0, width: 1440, height: 900)
+    let caret = NSRect(x: 400, y: 480, width: 0, height: 22)
+    let settings = QingTypeCandidateSettings(pageSize: 7)
+    let items = (0..<95).map { QingTypeCandidate(index: $0, text: "词") }
+    let presenter = QingTypeCandidatePresenter(showsWindow: false, visibleScreen: { _ in screen })
+    let window = presenter.window
+    var picked: Int?
+    presenter.onSelect = { picked = $0 }
+    presenter.update(candidates: Array(items.prefix(64)), highlighted: 0, settings: settings, caretRect: caret)
+    presenter.expand()
+    guard let scroll = window.contentView?.subviews.compactMap({ $0 as? NSScrollView }).first,
+          let document = scroll.documentView else { check(false, "expanded document exists"); return }
+    func scrollToEnd() {
+      document.scroll(NSPoint(x: 0, y: document.bounds.maxY))
+      scroll.reflectScrolledClipView(scroll.contentView)
+    }
+    func visibleSelection() -> Bool {
+      guard window.selectedIndex >= window.numberedCandidates.count,
+            window.allCellFrames.indices.contains(window.selectedIndex) else { return false }
+      let frame = window.allCellFrames[window.selectedIndex].offsetBy(dx: 0, dy: -scroll.frame.minY)
+      return scroll.contentView.bounds.contains(frame)
+    }
+    window.highlight(6)
+    scrollToEnd()
+    check(visibleSelection(), "manual scrolling moves a hidden body highlight onto a fully visible row")
+    let visible = window.selectedIndex
+    var synced: Int?
+    _ = presenter.prepareForEngineKey(modifiers: 0) { synced = $0; return true }
+    check(visibleSelection() && synced == visible, "implicit commits synchronize the visible scrolled selection")
+    for key: UInt16 in [49, 36] {
+      picked = nil
+      _ = presenter.handleKey(code: key, text: nil)
+      check(visibleSelection() && picked == visible, "Space and Return cannot commit an offscreen body candidate")
+    }
+    window.highlight(6)
+    check(window.selectedIndex == 6 && visibleSelection(), "keyboard navigation can scroll back to the requested cell")
+    window.highlight(2)
+    scrollToEnd()
+    check(window.selectedIndex == 2, "scrolling leaves the fixed header selection alone")
+    presenter.hide()
+
+    let long = String(repeating: "中文长句", count: 6)
+    let phrases = [long, "甲", long, "乙"].enumerated().map { QingTypeCandidate(index: $0.offset, text: $0.element) }
+    for size in [16, 32] {
+      let font = NSFont.systemFont(ofSize: CGFloat(size))
+      let required = (long as NSString).size(withAttributes: [.font: font]).width
+      presenter.update(candidates: phrases, highlighted: 0, settings: .init(fontSize: size), caretRect: caret)
+      let compactWidth = window.frame.width
+      presenter.expand()
+      check(presenter.isExpanded && screen.contains(window.frame) && window.frame.width >= compactWidth &&
+            window.allCellFrames[0].width - 18 >= required && window.allCellFrames[2].width - 18 >= required &&
+            !window.cellFrames[0].intersects(window.toggleFrame),
+            "a 24-character phrase fits in both expanded header and body at \(size) pt")
+      presenter.hide()
+    }
+
+    for height in [320, 600] {
+      let small = NSRect(x: 0, y: 0, width: 800, height: height)
+      let middle = NSRect(x: 250, y: height / 2, width: 0, height: 22)
+      let vertical = QingTypeCandidatePresenter(showsWindow: false, visibleScreen: { _ in small })
+      let stack = vertical.window
+      vertical.onSelect = { picked = $0 }
+      vertical.update(candidates: Array(items.prefix(9)), highlighted: 0,
+                      settings: .init(layout: "stacked", fontSize: 32, pageSize: 9), caretRect: middle)
+      let first = stack.numberedCandidates
+      picked = nil
+      _ = vertical.handleKey(code: 25, text: "9")
+      check(!first.isEmpty && first.count < 9 && picked == nil && stack.hasMoreCandidates &&
+            stack.cellFrames.allSatisfy { stack.contentView!.bounds.contains($0) } &&
+            (stack.frame.maxY <= middle.minY || stack.frame.minY >= middle.maxY),
+            "large vertical candidates stay clear of the caret and hidden digits are inert at height \(height)")
+      _ = vertical.page(up: false)
+      check(stack.numberedCandidates.first?.index == first.count && stack.selectedIndex == first.count,
+            "stacked paging starts at the first hidden choice at height \(height)")
+      _ = vertical.page(up: true)
+      check(stack.numberedCandidates == first, "stacked reverse paging restores the same visible choices")
+      vertical.hide()
+    }
+
+    for (size, limit) in (3...9).map({ ($0, $0) }) + [(5, 7), (7, 5)] {
+      let pager = QingTypeCandidatePresenter(showsWindow: false, visibleScreen: { _ in screen })
+      let style = QingTypeCandidateSettings(pageSize: limit)
+      let description = "menu size \(size), row limit \(limit)"
+      var base = 0
+      func refresh(_ index: Int) {
+        base = index / size * size
+        let batchSize = max(size, limit)
+        pager.update(candidates: Array(items.dropFirst(base).prefix(batchSize)), highlighted: index,
+                     hasMore: base + batchSize < items.count, settings: style, caretRect: caret,
+                     composition: "shi", menuPageSize: size)
+      }
+      pager.onPageOutsideSnapshot = refresh
+      pager.onLoadExpandedCandidates = { Array(items.dropFirst(base).prefix(QingTypeCandidateSource.expandedLimit)) }
+      pager.onSelect = { picked = $0 }
+      refresh(0)
+      pager.expand()
+      pager.collapse()
+      var rows: [[QingTypeCandidate]] = []
+      var aligned = true
+      for _ in items.indices {
+        let row = pager.window.numberedCandidates
+        if row == rows.last { break }
+        rows.append(row)
+        picked = nil
+        _ = pager.handleKey(code: 18, text: "1")
+        aligned = aligned && picked == row.first?.index && pager.window.selectedIndex == picked
+        _ = pager.page(up: false)
+      }
+      check(aligned && rows.flatMap { $0 } == items, "expand-collapse paging crosses 64 exactly once with \(description)")
+      var reverse = true
+      for row in rows.dropLast().reversed() {
+        _ = pager.page(up: true)
+        reverse = reverse && pager.window.numberedCandidates == row && pager.window.selectedIndex == row.first?.index
+      }
+      check(reverse, "reverse paging crosses the expanded snapshot boundary with \(description)")
+      pager.hide()
+      refresh(0)
+      pager.expand()
+      pager.window.highlight(63)
+      pager.collapse()
+      let last = pager.window.numberedCandidates.last?.index
+      _ = pager.page(up: false)
+      check(pager.window.numberedCandidates.first?.index == (last ?? -1) + 1 &&
+            pager.window.selectedIndex == pager.window.numberedCandidates.first?.index,
+            "collapsing on candidate 64 leaves a contiguous next page with \(description)")
+      pager.hide()
+    }
   }
 
   // Runs in an isolated temporary directory, without registering an input source.
@@ -651,7 +783,7 @@ enum QingTypeDiagnostics {
       }
       var settings = QingTypeSettings()
       let fixture = directory.appendingPathComponent("fixture.dict.yaml")
-      let extraCandidates = (1...12).map { "候选外观测试\($0)\tqi yan\t\(100000 + $0)\n" }.joined()
+      let extraCandidates = (1...75).map { "候选外观测试\($0)\tqi yan\t\(100000 + $0)\n" }.joined()
       try ("---\nname: fixture\nversion: '1'\n...\n清言词库已接通\tqing yan ce shi\t10000\n" + extraCandidates)
         .write(to: fixture, atomically: true, encoding: .utf8)
       settings.dictionaries = [try QingTypeContent.importDictionary(from: fixture, into: directory)]
@@ -685,7 +817,7 @@ enum QingTypeDiagnostics {
       try expect(api.select_schema(session, "luna_pinyin_simp"), "select simplified pinyin")
       let activeSchema = SquirrelConfig()
       try expect(activeSchema.open(schemaID: "luna_pinyin_simp", baseConfig: nil), "open active schema for paging")
-      let bindings = activeSchema.pagingBindings()
+      let bindings = activeSchema.keyBindings()
       activeSchema.close()
       try expect(bindings.direction(key: UInt32(XK_equal), modifiers: 0, paged: false) == false &&
                  bindings.direction(key: UInt32(XK_minus), modifiers: 0, paged: true) == true &&
@@ -753,7 +885,8 @@ enum QingTypeDiagnostics {
         }
         presenter.update(candidates: items, highlighted: base + Int(menu.highlighted_candidate_index),
                          hasMore: !menu.is_last_page, settings: QingTypeCandidateSettings(settings),
-                         caretRect: NSRect(x: 40, y: 280, width: 0, height: 20), composition: "qiyan")
+                         caretRect: NSRect(x: 40, y: 280, width: 0, height: 20), composition: "qiyan",
+                         menuPageSize: Int(menu.page_size))
       }
       pager.onPageOutsideSnapshot = { [weak pager] index in
         if let pager, api.highlight_candidate(session, index) { renderMenu(pager) }
@@ -771,6 +904,25 @@ enum QingTypeDiagnostics {
       _ = pager.handleKey(code: 116, text: nil)
       try expect(pager.window.numberedCandidates.last == seen.last && candidates() == pageBeforeRead,
                  "reverse navigation crosses the Rime boundary onto the previous final row")
+      let reference = QingTypeCandidateSource.read(api: api, session: session, startingAt: 0, limit: 75)
+      pager.onLoadExpandedCandidates = {
+        QingTypeCandidateSource.read(api: api, session: session, startingAt: 0)
+      }
+      pager.expand()
+      try expect(pager.isExpanded && pager.window.allCellFrames.count == QingTypeCandidateSource.expandedLimit,
+                 "long candidate fixture fills the expanded Rime snapshot")
+      pager.window.highlight(0) // Reverse navigation above stopped on the last row of the first menu.
+      pager.collapse()
+      seen.removeAll()
+      for _ in reference.indices {
+        let row = pager.window.numberedCandidates
+        guard !row.isEmpty, pager.window.selectedIndex == row.first?.index else { break }
+        seen += row
+        if seen.count >= 70 { break }
+        _ = pager.handleKey(code: 121, text: nil)
+      }
+      try expect(seen.count >= 70 && seen == Array(reference.prefix(seen.count)),
+                 "wrapped rows stay in Rime order across candidate 64 after expand and collapse")
       pager.hide()
       let later = expanded[settings.pageSize + 1]
       try expect(api.highlight_candidate(session, later.index), "native highlight synchronizes a candidate on a later page")

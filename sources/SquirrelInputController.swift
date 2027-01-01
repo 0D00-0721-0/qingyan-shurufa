@@ -30,7 +30,7 @@ final class QingTypeInputController: IMKInputController {
   private var currentApp: String = ""
   private var candidatePresenter: QingTypeCandidatePresenter?
   private var currentCandidateStart = 0
-  private var pagingBindings = QingTypePagingBindings()
+  private var keyBindings = QingTypeKeyBindings()
   private var currentSettings = QingTypeInputSettings()
   private var refreshAfterWake = false
 
@@ -110,7 +110,9 @@ final class QingTypeInputController: IMKInputController {
       if modifiers.contains(.command) {
         break
       }
-      if currentSettings.useSystemCandidates, candidatePresenter?.handleKey(event) == true {
+      if currentSettings.useSystemCandidates, candidatePresenter?.handleKey(event, digitIsInput: {
+        keyBindings.acceptsDigit($0, api: rimeAPI, session: session)
+      }) == true {
         handled = true
         break
       }
@@ -132,7 +134,7 @@ final class QingTypeInputController: IMKInputController {
         if rimeKeycode != 0 {
           let rimeModifiers = SquirrelKeycode.osxModifiersToRime(modifiers: modifiers)
           if currentSettings.useSystemCandidates, let presenter = candidatePresenter,
-             let up = pagingBindings.direction(key: rimeKeycode, modifiers: rimeModifiers,
+             let up = keyBindings.direction(key: rimeKeycode, modifiers: rimeModifiers,
                                                paged: (presenter.window.numberedCandidates.first?.index ?? 0) > 0),
              presenter.page(up: up) { return true }
           if currentSettings.useSystemCandidates,
@@ -265,13 +267,8 @@ final class QingTypeInputController: IMKInputController {
    */
   override func commitComposition(_ sender: Any!) {
     self.client ?= sender as? IMKTextInput
-    // print("[DEBUG] commitComposition: \(sender ?? "nil")")
-    //  commit raw input
-    if session != 0 {
-      if let input = rimeAPI.get_input(session) {
-        commit(string: String(cString: input))
-        rimeAPI.clear_composition(session)
-      }
+    if let text = QingTypeKeyboardInput.finishComposition(api: rimeAPI, session: session) {
+      commit(string: text)
     }
   }
 
@@ -389,7 +386,7 @@ private extension QingTypeInputController {
   func createSession() {
     candidatePresenter?.hide()
     currentCandidateStart = 0
-    pagingBindings = QingTypePagingBindings()
+    keyBindings = QingTypeKeyBindings()
     clearChord()
     let app = client?.bundleIdentifier() ?? {
       QingTypeInputController.unknownAppCnt &+= 1
@@ -492,7 +489,7 @@ private extension QingTypeInputController {
       // swiftlint:disable:next identifier_name
       if let schema_id = status.schema_id, schemaId == "" || schemaId != String(cString: schema_id) {
         schemaId = String(cString: schema_id)
-        pagingBindings = NSApp.squirrelAppDelegate.loadSettings(for: schemaId)
+        keyBindings = NSApp.squirrelAppDelegate.loadSettings(for: schemaId)
         // inline preedit
         currentSettings = NSApp.squirrelAppDelegate.currentInputSettings()
         if let panel = NSApp.squirrelAppDelegate.panel {
@@ -687,7 +684,7 @@ private extension QingTypeInputController {
         }
         candidatePresenter?.update(candidates: expandedCandidates, highlighted: start + highlighted,
                                    hasMore: readFailed && !lastPage, settings: currentSettings.candidateSettings,
-                                   caretRect: inputPos, composition: self.preedit)
+                                   caretRect: inputPos, composition: self.preedit, menuPageSize: pageSize)
       } else {
         let batch = QingTypeCandidateSource.collapsedBatch(
           api: rimeAPI,
@@ -700,7 +697,7 @@ private extension QingTypeInputController {
         )
         candidatePresenter?.update(candidates: batch.candidates, highlighted: start + highlighted,
                                    hasMore: batch.hasMore, settings: currentSettings.candidateSettings,
-                                   caretRect: inputPos, composition: self.preedit)
+                                   caretRect: inputPos, composition: self.preedit, menuPageSize: pageSize)
       }
       return
     }

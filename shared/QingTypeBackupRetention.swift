@@ -4,6 +4,15 @@ import Foundation
 enum QingTypeBackupRetention {
   private static let markerName = ".qingtype-owned-backup.json"
   static let fullPrefix = "full-"
+
+  // Same-version activation can move input-source caches without archiving
+  // a bundle. Only a committed installation may own and rotate this backup.
+  static func finishInstallation(at backup: URL) throws {
+    let exists = FileManager.default.fileExists(atPath: backup.path)
+    if exists { try markOwned(backup) }
+    _ = try prune(in: backup.deletingLastPathComponent(), prefixes: ["install-", "apply-"],
+                  keeping: 3, preserving: exists ? backup : nil)
+  }
   private struct Manifest: Codable, Equatable {
     let name: String
     let entries: [String: String]

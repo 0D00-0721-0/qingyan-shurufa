@@ -10,6 +10,8 @@ final class QingTypeCandidatePresenter {
   var onLoadExpandedCandidates: (() -> [QingTypeCandidate])?
   private var candidates: [QingTypeCandidate] = []
   private var hasMoreBeyondSnapshot = false
+  private var menuPageSize = 1
+  private var collapsing = false
   private var settings = QingTypeCandidateSettings()
   private var caretRect = NSRect.zero
   private var awaitingCaret = false
@@ -30,7 +32,8 @@ final class QingTypeCandidatePresenter {
   }
 
   func update(candidates: [QingTypeCandidate], highlighted: Int, hasMore: Bool = false,
-              settings: QingTypeCandidateSettings, caretRect: NSRect, composition: String = "") {
+              settings: QingTypeCandidateSettings, caretRect: NSRect, composition: String = "",
+              menuPageSize: Int? = nil) {
     guard !candidates.isEmpty else { hide(); return }
     guard QingTypeCandidatePlacement.isUsable(caretRect) else {
       // A client can return an empty line rect while changing focus. The last
@@ -40,6 +43,7 @@ final class QingTypeCandidatePresenter {
       return
     }
     awaitingCaret = false
+    self.menuPageSize = max(1, menuPageSize ?? settings.pageSize)
     let keepExpandedSnapshot = !isExpanded && !hasMoreBeyondSnapshot && hasMore &&
       self.candidates.starts(with: candidates) &&
       engineHighlight == highlighted && self.composition == composition
@@ -67,10 +71,19 @@ final class QingTypeCandidatePresenter {
     guard !candidates.isEmpty, QingTypeCandidatePlacement.isUsable(caretRect) else { return }
     // Let AppKit release detached controls before the next key in a burst.
     autoreleasepool {
-      window.present(candidates: candidates, highlighted: highlighted, caretRect: caretRect,
+      // Keep the expanded cache, but wrap each Rime page independently.
+      // Otherwise returning from the next menu can change the prior row.
+      var displayed = candidates
+      if !isExpanded, onPageOutsideSnapshot != nil, candidates.count > menuPageSize,
+         let offset = candidates.firstIndex(where: { $0.index == highlighted }) {
+        let start = offset / menuPageSize * menuPageSize
+        displayed = Array(candidates.dropFirst(start).prefix(menuPageSize))
+      }
+      window.present(candidates: displayed, highlighted: highlighted, caretRect: caretRect,
                      fontSize: settings.fontSize, pageSize: settings.pageSize,
                      expanded: isExpanded, vertical: settings.isVertical,
-                     hasMoreBeyondCandidates: hasMoreBeyondSnapshot, show: showsWindow, animate: animate)
+                     hasMoreBeyondCandidates: hasMoreBeyondSnapshot || displayed.count < candidates.count,
+                     show: showsWindow, animate: animate || collapsing)
     }
   }
 
@@ -96,7 +109,23 @@ final class QingTypeCandidatePresenter {
   func collapse() {
     guard isExpanded else { return }
     isExpanded = false
+    if needsCompletePage(highlighted) {
+      // A successful Rime request calls update and renders synchronously.
+      collapsing = true
+      defer { collapsing = false }
+      onPageOutsideSnapshot?(highlighted)
+      guard candidates.count == QingTypeCandidateSource.expandedLimit else { return }
+    }
     render(animate: true)
+  }
+
+  // Both the expanded limit and a row limit larger than the engine page
+  // can cut the next menu in half. Fetch it before showing its first item.
+  private func needsCompletePage(_ index: Int) -> Bool {
+    guard onPageOutsideSnapshot != nil, candidates.count > menuPageSize,
+          hasMoreBeyondSnapshot || candidates.count == QingTypeCandidateSource.expandedLimit,
+          let offset = candidates.firstIndex(where: { $0.index == index }) else { return false }
+    return offset >= candidates.count - candidates.count % menuPageSize
   }
 
   // Browse the row we actually drew. Within the snapshot, keep Rime's
@@ -108,7 +137,7 @@ final class QingTypeCandidatePresenter {
           let last = window.numberedCandidates.last else { return false }
     let target = up ? first.index - 1 : last.index + 1
     guard target >= 0 else { return true }
-    if candidates.contains(where: { $0.index == target }) {
+    if candidates.contains(where: { $0.index == target }) && !needsCompletePage(target) {
       highlighted = target
       render()
     } else if up || hasMoreBeyondSnapshot || candidates.count == QingTypeCandidateSource.expandedLimit {
@@ -121,15 +150,17 @@ final class QingTypeCandidatePresenter {
     return true
   }
 
-  func handleKey(_ event: NSEvent) -> Bool {
+  func handleKey(_ event: NSEvent, digitIsInput: (String) -> Bool = { _ in false }) -> Bool {
     guard event.type == .keyDown,
           event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty else { return false }
-    return handleKey(code: event.keyCode, text: event.charactersIgnoringModifiers)
+    return handleKey(code: event.keyCode, text: event.charactersIgnoringModifiers, digitIsInput: digitIsInput)
   }
 
   func prepareForEngineKey(modifiers: UInt32, highlight: (Int) -> Bool) -> Bool {
     let passThrough = kReleaseMask.rawValue | kControlMask.rawValue | kAltMask.rawValue | kSuperMask.rawValue
-    guard modifiers & passThrough == 0, !candidates.isEmpty, highlighted != engineHighlight else { return true }
+    guard modifiers & passThrough == 0, !candidates.isEmpty else { return true }
+    window.ensureVisibleSelection()
+    guard highlighted != engineHighlight else { return true }
     guard candidates.contains(where: { $0.index == highlighted }), highlight(highlighted) else { return false }
     // Hover and grid navigation stay local. Synchronize only immediately before
     // Rime handles a key, so implicit commits use the visible selection without
@@ -138,8 +169,10 @@ final class QingTypeCandidatePresenter {
     return true
   }
 
-  func handleKey(code: UInt16, text: String?) -> Bool {
+  func handleKey(code: UInt16, text: String?, digitIsInput: (String) -> Bool = { _ in false }) -> Bool {
     let number = text.flatMap { $0.count == 1 ? Int($0) : nil }.flatMap { (1...9).contains($0) ? $0 : nil }
+    // Explicitly opening the grid restores number selection even for codes.
+    if !isExpanded, number != nil, let text, digitIsInput(text) { return false }
     // Pass Space through to Rime's current highlight. Never forward an
     // invisible candidate number to the engine while waiting for placement.
     if awaitingCaret { return number != nil }

@@ -48,6 +48,23 @@ struct ContentTests {
     try rejects { _ = try QingTypeContent.importDictionary(from: source.appendingPathComponent("escape.dict.yaml"), into: destination) }
     try "---\nname: missing\nimport_tables: [not_here]\n...\n".write(to: source.appendingPathComponent("missing.dict.yaml"), atomically: true, encoding: .utf8)
     try rejects { _ = try QingTypeContent.importDictionary(from: source.appendingPathComponent("missing.dict.yaml"), into: destination) }
+    let learning = destination.appendingPathComponent("test.userdb")
+    try FileManager.default.createDirectory(at: learning, withIntermediateDirectories: false)
+    try Data("unchanged".utf8).write(to: learning.appendingPathComponent("test"))
+    let beforeBatch = try QingTypeBackupRetention.contents(of: destination)
+    for _ in 0..<3 {
+      try rejects {
+        _ = try QingTypeContent.importDictionaries(from: [input, numeric, source.appendingPathComponent("missing.dict.yaml")],
+                                                  into: destination)
+      }
+      try expect(try QingTypeBackupRetention.contents(of: destination) == beforeBatch,
+                 "failed batch leaves no tables or staging directory and preserves existing data")
+    }
+    let batch = try QingTypeContent.importDictionaries(from: [input, numeric], into: destination)
+    try expect(batch.map(\.name) == ["package", "8105"] && batch.flatMap(\.tables).count == 3 &&
+               batch.flatMap(\.tables).allSatisfy {
+                 FileManager.default.fileExists(atPath: destination.appendingPathComponent($0 + ".dict.yaml").path)
+               }, "successful batch publishes all selected dictionaries and dependencies in order")
     let fakeModel = source.appendingPathComponent("broken.gram")
     var fake = Data("Rime::Grammar/1.0".utf8)
     fake.append(Data(repeating: 0, count: 2048))

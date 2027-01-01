@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import Yams
 
 enum QingTypeRimeIceDiagnostics {
@@ -80,6 +80,41 @@ enum QingTypeRimeIceDiagnostics {
       checks += try QingTypeInputModeDiagnostics.checkCapsLock(api: api, session: session, profile: "Rime Ice with Shift disabled")
       checks += try QingTypeInputModeDiagnostics.checkEditingKeys(api: api, session: session, profile: "Rime Ice", useShift: settings.useShift)
       checks += try QingTypeInputModeDiagnostics.checkCandidatePunctuation(api: api, session: session, profile: "Rime Ice", settings: settings)
+      let config = SquirrelConfig()
+      try expect(config.open(schemaID: settings.schema, baseConfig: nil), "open deployed digit recognizers")
+      let bindings = config.keyBindings()
+      config.close()
+      let presenter = QingTypeCandidatePresenter(showsWindow: false)
+      let digitIsInput: (String) -> Bool = { bindings.acceptsDigit($0, api: api, session: session) }
+      var picked: Int?
+      presenter.onSelect = { picked = $0 }
+      for (code, expected) in [("R12345", "一万二千三百四十五"), ("U4e2d", "中"),
+                               ("N20260101", "年"), ("cC1+2", "3"), ("v10", "十")] {
+        api.clear_composition(session)
+        presenter.hide()
+        for byte in code.utf8 {
+          let char = String(UnicodeScalar(byte))
+          let digit = (48...57).contains(byte)
+          if digit && presenter.handleKey(code: 18, text: char, digitIsInput: digitIsInput) { break }
+          let shift = (65...90).contains(byte) || char == "+"
+          _ = api.process_key(session, Int32(byte), shift ? Int32(kShiftMask.rawValue) : 0)
+          let words = QingTypeCandidateSource.read(api: api, session: session, startingAt: 0)
+          presenter.update(candidates: words, highlighted: 0, settings: QingTypeCandidateSettings(settings),
+                           caretRect: NSRect(x: 200, y: 400, width: 0, height: 20))
+        }
+        try expect(picked == nil && api.get_input(session).map { String(cString: $0) } == code &&
+                   presenter.window.numberedCandidates.contains { $0.text.contains(expected) },
+                   "\(code) passes matching digits to the Rime Ice translator")
+      }
+      _ = candidates("R12")
+      api.set_caret_pos(session, 2)
+      try expect(bindings.acceptsDigit("3", api: api, session: session), "recognizer accepts a mid-code digit")
+      let ordinary = candidates("ni")
+      presenter.update(candidates: ordinary, highlighted: 0, settings: QingTypeCandidateSettings(settings),
+                       caretRect: NSRect(x: 200, y: 400, width: 0, height: 20))
+      try expect(presenter.handleKey(code: 19, text: "2", digitIsInput: digitIsInput) && picked == 1,
+                 "ordinary pinyin retains visible numeric selection")
+      presenter.hide()
       try expect(candidates("hello").contains { $0.text.lowercased() == "hello" }, "English dependency is loaded")
       let dates = candidates("rq").map(\.text)
       try expect(dates.contains { $0.range(of: "^20[0-9]{2}-[0-9]{2}-[0-9]{2}$", options: .regularExpression) != nil }, "Lua date translator executes")

@@ -101,9 +101,16 @@ final class SquirrelConfig {
 
   // Snapshot the schema's actual paging aliases once. A comma, period or
   // bracket may be punctuation in another schema (including Rime Ice).
-  func pagingBindings() -> QingTypePagingBindings {
-    var result = QingTypePagingBindings()
+  func keyBindings() -> QingTypeKeyBindings {
+    var result = QingTypeKeyBindings()
     guard isOpen else { return result }
+    if getString("schema/schema_id") == "rime_ice" {
+      for name in ["number", "unicode", "gregorian_to_lunar", "calculator", "punct"] {
+        if let pattern = getString("recognizer/patterns/" + name) {
+          result.addDigitPattern(pattern)
+        }
+      }
+    }
     let root = "key_binder/bindings"
     for index in 0..<rimeAPI.config_list_size(&config, root) {
       let path = "\(root)/@\(index)"

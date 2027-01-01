@@ -245,7 +245,7 @@ final class SettingsModel: ObservableObject {
           }
         } else {
           let imported = try await Task.detached {
-            try urls.map { try QingTypeContent.importDictionary(from: $0, into: QingTypePaths.userDirectory) }
+            try QingTypeContent.importDictionaries(from: urls, into: QingTypePaths.userDirectory)
           }.value
           settings.dictionaries.append(contentsOf: imported)
         }

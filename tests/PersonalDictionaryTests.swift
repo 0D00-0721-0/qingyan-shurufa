@@ -210,6 +210,32 @@ struct PersonalDictionaryTests {
       let checkedRecovery = try await cancelledCheck.value
       try expect(checkedRecovery, "cancelled preflight stops, but rollback can still verify equivalent settings")
       try rejects({ _ = try baseline.matches(Data("{".utf8)) }, "malformed baseline must not bypass the snapshot check")
+      for nested in [false, true] {
+        var object = try JSONSerialization.jsonObject(with: reformatted) as! [String: Any]
+        if nested {
+          var list = object["personalWords"] as! [[String: Any]]
+          list[0]["futureWordField"] = "keep"
+          object["personalWords"] = list
+        } else {
+          object["futureOption"] = ["keep": true]
+        }
+        let edited = try JSONSerialization.data(withJSONObject: object)
+        try edited.write(to: json, options: .atomic)
+        let reopened = try QingTypeSettings.Snapshot(from: target)
+        try expect(try !baseline.matches(edited) && !reopened.matches(edited),
+                   "a new top-level or nested key cannot look like reformatting, even on reopen")
+        try rejects({ try draft.save(to: target) }, "standalone save must not drop unsupported fields")
+        do {
+          _ = try await QingTypeConfigurationApply.apply(QingTypeSettings.PreparedSave(draft), to: target, replacing: baseline) {
+            deployCalls += 1
+            return deployment(true)
+          }
+          throw SettingsError.invalid("FAIL: ignored unknown fields")
+        } catch let error as SettingsError {
+          try expect(error.localizedDescription.contains("settings.json") && deployCalls == 0 &&
+                     (try Data(contentsOf: json)) == edited, "external keys survive a blocked configuration transaction")
+        }
+      }
       var external = baseline.settings
       external.personalWords[0].weight += 1
       let prepared = try QingTypeSettings.PreparedSave(draft)

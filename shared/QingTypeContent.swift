@@ -122,7 +122,43 @@ enum QingTypeContent {
   // Read dictionary data only. Dependencies stay inside the selected file's folder.
   // A flat list is returned because Rime does not recursively expand import_tables.
   static func importDictionary(from source: URL, into directory: URL) throws -> DictionaryAsset {
+    try importDictionaries(from: [source], into: directory)[0]
+  }
+
+  // The picker publishes a single batch. Keep all its tables private until
+  // every selected dictionary and every dependency has passed validation.
+  static func importDictionaries(from sources: [URL], into directory: URL) throws -> [DictionaryAsset] {
+    guard !sources.isEmpty else { return [] }
     try QingTypePaths.checkDirectory(directory)
+    let manager = FileManager.default
+    try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+    let staging = directory.appendingPathComponent(".dictionary-import-\(UUID())")
+    try manager.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    defer { try? manager.removeItem(at: staging) }
+    let assets = try sources.map { try stageDictionary(from: $0, in: staging) }
+    var moved: [URL] = []
+    do {
+      for table in assets.flatMap(\.tables) {
+        let name = table + ".dict.yaml"
+        let target = directory.appendingPathComponent(name)
+        try manager.moveItem(at: staging.appendingPathComponent(name), to: target)
+        moved.append(target)
+      }
+    } catch {
+      var remaining = [String]()
+      for target in moved {
+        do { try manager.removeItem(at: target) }
+        catch { remaining.append(target.lastPathComponent) }
+      }
+      if !remaining.isEmpty {
+        throw SettingsError.invalid("词库导入失败，部分新文件未能清理：\(remaining.joined(separator: "、"))")
+      }
+      throw error
+    }
+    return assets
+  }
+
+  private static func stageDictionary(from source: URL, in staging: URL) throws -> DictionaryAsset {
     guard source.lastPathComponent.hasSuffix(".dict.yaml") else {
       throw SettingsError.invalid("请选择 Rime 的 .dict.yaml 词库文件。")
     }
@@ -189,22 +225,7 @@ enum QingTypeContent {
     }
     try read(source, isRoot: true)
     guard count > 0 else { throw SettingsError.invalid("词库中没有可导入的词条。") }
-    try manager.createDirectory(at: directory, withIntermediateDirectories: true)
-    let staging = directory.appendingPathComponent(".dictionary-import-\(id)")
-    try manager.createDirectory(at: staging, withIntermediateDirectories: false)
-    defer { try? manager.removeItem(at: staging) }
     for (name, data) in output { try data.write(to: staging.appendingPathComponent(name), options: .atomic) }
-    var moved: [URL] = []
-    do {
-      for name in output.keys.sorted() {
-        let target = directory.appendingPathComponent(name)
-        try manager.moveItem(at: staging.appendingPathComponent(name), to: target)
-        moved.append(target)
-      }
-    } catch {
-      for url in moved { try? manager.removeItem(at: url) }
-      throw error
-    }
     return DictionaryAsset(id: id, name: displayName, tables: tableNames.values.sorted(), wordCount: count)
   }
 }

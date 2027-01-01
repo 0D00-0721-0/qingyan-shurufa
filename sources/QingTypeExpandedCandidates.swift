@@ -75,7 +75,7 @@ private struct CollapsedCandidateLayout {
 
 // The native expanded panel is a six-column grid. Long candidates occupy more
 // than one column, so a first row may contain three complete phrases, not six
-// truncated cells. Its width is independent of the collapsed page's word lengths.
+// truncated cells. Only a phrase wider than all six columns widens the grid.
 private struct ExpandedCandidateLayout {
   struct Item {
     var frame: NSRect
@@ -88,16 +88,20 @@ private struct ExpandedCandidateLayout {
 
   init(candidates: [QingTypeCandidate], pointSize: CGFloat, rowHeight: CGFloat, maxWidth: CGFloat,
        measureWidth: (String) -> CGFloat) {
-    width = min(maxWidth, QingTypeCandidateMetrics.nativeWidth(pointSize: pointSize))
+    let widths = candidates.map { ceil(measureWidth($0.text)) + 25 }
+    let chrome = QingTypeCandidateMetrics.chromeWidth
+    // Six half-point columns grow in three-point steps. Round up before
+    // clamping to the display so the longest phrase still fits after rounding.
+    let required = ceil((widths.max() ?? 0) / 3) * 3 + chrome
+    width = min(maxWidth, max(QingTypeCandidateMetrics.nativeWidth(pointSize: pointSize), required))
     // Half-point boundaries are exact in binary and avoid fractional-metric
     // overlap with the chevron while matching the 2x reference's column spacing.
-    let cellWidth = floor((width - QingTypeCandidateMetrics.chromeWidth) / 6 * 2) / 2
+    let cellWidth = max(0, floor((width - chrome) / 6 * 2) / 2)
     items.reserveCapacity(candidates.count)
     var row = 0
     var column = 0
-    for candidate in candidates {
-      let textWidth = measureWidth(candidate.text)
-      let span = min(6, max(1, Int(ceil((textWidth + 25) / max(1, cellWidth)))))
+    for naturalWidth in widths {
+      let span = min(6, max(1, Int(ceil(naturalWidth / max(1, cellWidth)))))
       if column + span > 6 { row += 1; column = 0 }
       items.append(Item(frame: NSRect(x: QingTypeCandidateMetrics.leading + CGFloat(column) * cellWidth,
                                      y: CGFloat(row) * rowHeight, width: CGFloat(span) * cellWidth, height: rowHeight), row: row))
@@ -128,9 +132,15 @@ enum QingTypeCandidatePlacement {
     let height = min(size.height, screen.height)
     let below = caret.minY - QingTypeCandidateMetrics.caretGap - height
     let above = caret.maxY + QingTypeCandidateMetrics.caretGap
-    let y = !preferAbove && below >= screen.minY ? below : above
+    let keepAbove = preferAbove && above + height <= screen.maxY
+    let y = !keepAbove && below >= screen.minY ? below : above
     return NSRect(x: min(max(caret.minX - QingTypeCandidateMetrics.anchorOffset, screen.minX), screen.maxX - width),
                   y: min(max(y, screen.minY), screen.maxY - height), width: width, height: height)
+  }
+
+  static func availableHeight(caret: NSRect, screen: NSRect) -> CGFloat {
+    let room = max(caret.minY - screen.minY, screen.maxY - caret.maxY) - QingTypeCandidateMetrics.caretGap
+    return min(screen.height, max(0, room))
   }
 }
 
@@ -285,6 +295,7 @@ final class QingTypeExpandedCandidates: NSPanel {
   private let header = CandidateRowsView(frame: .zero)
   private let divider = NSBox(frame: .zero)
   private let scroll = NSScrollView()
+  private var layingOut = false
   private var disclosureButton: NSButton?
   private let reduceMotion: () -> Bool
   private var transitionID = 0
@@ -344,6 +355,9 @@ final class QingTypeExpandedCandidates: NSPanel {
     scroll.hasVerticalScroller = true
     scroll.autohidesScrollers = true
     scroll.scrollerStyle = .overlay
+    scroll.contentView.postsBoundsChangedNotifications = true
+    NotificationCenter.default.addObserver(self, selector: #selector(viewportChanged),
+      name: NSView.boundsDidChangeNotification, object: scroll.contentView)
     if let image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: "展开候选") {
       let button = NSButton(image: image, target: self, action: #selector(toggle))
       button.isBordered = false
@@ -370,15 +384,19 @@ final class QingTypeExpandedCandidates: NSPanel {
     return measured
   }
 
+  private func stackCapacity(pageSize: Int, rowHeight: CGFloat, caret: NSRect, screen: NSRect) -> Int {
+    let room = QingTypeCandidatePlacement.availableHeight(caret: caret, screen: screen)
+    let inset = QingTypeCandidateMetrics.verticalInset * 2
+    return min(pageSize, max(1, Int(floor((room - inset) / rowHeight))))
+  }
+
   func canExpand(candidates: [QingTypeCandidate], highlighted: Int, caretRect: NSRect,
                  fontSize: Int, pageSize: Int, vertical: Bool) -> Bool {
     guard !candidates.isEmpty else { return false }
     let limit = max(1, pageSize)
     if vertical {
-      let offset = candidates.firstIndex { $0.index == highlighted } ?? 0
-      let pageStart = offset / limit * limit
-      let rowCount = min(limit, max(0, candidates.count - pageStart))
-      return candidates.count > rowCount
+      return candidates.count > stackCapacity(pageSize: limit, rowHeight: max(28, CGFloat(fontSize) + 10),
+                                              caret: caretRect, screen: visibleScreen(caretRect))
     }
     let pointSize = CGFloat(fontSize)
     let screen = visibleScreen(caretRect)
@@ -398,10 +416,14 @@ final class QingTypeExpandedCandidates: NSPanel {
                hasMoreBeyondCandidates: Bool = false, show: Bool = true,
                animate: Bool = false) {
     guard !candidates.isEmpty else { orderOut(nil); return }
+    layingOut = true
+    defer { layingOut = false }
     let presentationChanged = self.expanded != expanded
+    // A collapsed menu can be any page of the grid, including a final
+    // partial page completed by Rime. Keep the same anchor across the toggle.
     let sameCandidates = self.candidates == candidates ||
-      (presentationChanged && !self.candidates.isEmpty && !candidates.isEmpty &&
-       (candidates.starts(with: self.candidates) || self.candidates.starts(with: candidates)))
+      (presentationChanged && self.selectedIndex == highlighted &&
+       candidates.contains { $0.index == highlighted && self.candidates.contains($0) })
     let sameContext = sameCandidates && self.caretRect == caretRect &&
       self.fontSize == fontSize && self.pageSize == max(1, pageSize) && self.vertical == vertical
     let selectionChanged = self.selectedIndex != highlighted
@@ -415,7 +437,7 @@ final class QingTypeExpandedCandidates: NSPanel {
     let pointSize = CGFloat(fontSize)
     let rowHeight = max(28, pointSize + 10)
     let screen = visibleScreen(caretRect)
-    let maxWidth = min(600, screen.width)
+    let maxWidth = screen.width
     // Reserve the chevron's entire hit region, even for the last candidate.
     let chromeWidth = QingTypeCandidateMetrics.chromeWidth
     let measure: (String) -> CGFloat = { self.measureTextWidth($0, pointSize: pointSize) }
@@ -435,8 +457,9 @@ final class QingTypeExpandedCandidates: NSPanel {
     } else if vertical {
       grid = nil
       let offset = candidates.firstIndex { $0.index == highlighted } ?? 0
-      pageStart = offset / self.pageSize * self.pageSize
-      row = Array(candidates.dropFirst(pageStart).prefix(self.pageSize))
+      let capacity = stackCapacity(pageSize: self.pageSize, rowHeight: rowHeight, caret: caretRect, screen: screen)
+      pageStart = offset / capacity * capacity
+      row = Array(candidates.dropFirst(pageStart).prefix(capacity))
       widths = row.map { max(36, measure($0.text) + 25) }
       width = min(maxWidth, max(160, (widths.max() ?? 100) + chromeWidth))
     } else {
@@ -453,8 +476,9 @@ final class QingTypeExpandedCandidates: NSPanel {
     let headerCount = grid?.headerCount ?? row.count
     hasMoreCandidates = candidates.count > headerCount || hasMoreBeyondCandidates
     let bodyRows = grid?.bodyRows ?? 0
-    let bodyHeight = min(CGFloat(min(4, bodyRows)) * rowHeight, max(0, screen.height - rowHeight - 12))
     let inset = QingTypeCandidateMetrics.verticalInset
+    let room = QingTypeCandidatePlacement.availableHeight(caret: caretRect, screen: screen)
+    let bodyHeight = min(CGFloat(min(4, bodyRows)) * rowHeight, max(0, room - rowHeight - inset * 2))
     let height = (expanded ? rowHeight + bodyHeight : (vertical ? rowHeight * CGFloat(row.count) : rowHeight)) + inset * 2
     // Once expansion needs the upper side, keep that side while the input
     // context is unchanged. A shorter capsule must not jump below the caret
@@ -632,6 +656,22 @@ final class QingTypeExpandedCandidates: NSPanel {
 
   @objc private func toggle() { onToggle?() }
 
+  @objc private func viewportChanged(_ notification: Notification) {
+    ensureVisibleSelection()
+  }
+
+  // Track manual scrolling independently of mouse movement. The fixed
+  // header never scrolls. Prefer a complete row over a clipped edge.
+  func ensureVisibleSelection() {
+    guard expanded, !layingOut, let body = scroll.documentView,
+          let selected = cells.first(where: { $0.candidate.index == selectedIndex }),
+          selected.superview === body else { return }
+    let viewport = scroll.contentView.bounds
+    guard !viewport.intersects(selected.frame) else { return }
+    let visible = cells.first { $0.superview === body && viewport.contains($0.frame) }
+    if let next = visible ?? cells.first { highlight(next.candidate.index, scrollToSelection: false) }
+  }
+
   private func updateHighlight(scrollToSelection: Bool) {
     cells.forEach { $0.selectedCandidate = $0.candidate.index == selectedIndex }
     if scrollToSelection, let cell = cells.first(where: { $0.candidate.index == selectedIndex }), cell.superview === scroll.documentView {
@@ -666,6 +706,7 @@ final class QingTypeExpandedCandidates: NSPanel {
     highlight(candidates[next].index)
   }
   func pickSelected() {
+    ensureVisibleSelection()
     guard candidates.contains(where: { $0.index == selectedIndex }) else { return }
     onPick?(selectedIndex)
   }

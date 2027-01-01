@@ -205,6 +205,53 @@ enum QingTypeInputModeDiagnostics {
     return checks
   }
 
+  static func checkSessionEnd(api: RimeApi_stdbool, session: RimeSessionId, profile: String) throws -> Int {
+    _ = NSApplication.shared
+    let field = NSTextView(frame: NSRect(x: 0, y: 0, width: 320, height: 80))
+    var checks = 0
+    func expect(_ ok: Bool, _ message: String) throws {
+      guard ok else { throw SettingsError.invalid("FAIL: \(profile): \(message)") }
+      checks += 1
+      print("PASS: \(profile): \(message)")
+    }
+    func finish() {
+      if let text = QingTypeKeyboardInput.finishComposition(api: api, session: session) {
+        field.insertText(text, replacementRange: .empty)
+      }
+    }
+    api.clear_composition(session)
+    api.set_option(session, "ascii_mode", false)
+    field.string = "保留这段已选中文字"
+    field.setSelectedRange(NSRange(location: 2, length: 4))
+    finish()
+    try expect(field.string == "保留这段已选中文字" && field.selectedRange().length == 4,
+               "ending an idle session leaves selected host text alone")
+    for byte in "xi'an".utf8 { _ = api.process_key(session, Int32(byte), 0) }
+    api.set_caret_pos(session, 2)
+    try expect(QingTypeKeyboardInput.finishComposition(api: api, session: session) == "xi'an",
+               "unconverted input preserves its spelling and suffix at focus loss")
+    for byte in "nihaoshijie".utf8 { _ = api.process_key(session, Int32(byte), 0) }
+    api.set_caret_pos(session, 2)
+    let choices = QingTypeCandidateSource.read(api: api, session: session, startingAt: 0)
+    guard let ni = choices.first(where: { $0.text == "你" }), api.select_candidate(session, ni.index) else {
+      throw SettingsError.invalid("Missing partial conversion for \(profile)")
+    }
+    field.string = "正文"
+    field.setSelectedRange(NSRange(location: 2, length: 0))
+    field.setMarkedText("你hao shi jie", selectedRange: NSRange(location: 1, length: 0), replacementRange: .empty)
+    finish()
+    try expect(field.string == "正文你haoshijie" && !field.hasMarkedText(),
+               "ending a partial conversion preserves confirmed Chinese and all remaining letters")
+    field.setSelectedRange(NSRange(location: 0, length: 2))
+    finish()
+    var commit = RimeCommit.rimeStructInit()
+    let pending = api.get_commit(session, &commit)
+    if pending { _ = api.free_commit(&commit) }
+    try expect(!pending && field.string == "正文你haoshijie" && field.selectedRange().length == 2,
+               "repeated deactivation cannot duplicate input or erase the next selection")
+    return checks
+  }
+
   static func checkEditingKeys(api: RimeApi_stdbool, session: RimeSessionId,
                                profile: String, useShift: Bool) throws -> Int {
     var checks = 0
@@ -234,6 +281,7 @@ enum QingTypeInputModeDiagnostics {
       commits = []
       for key in text.utf8 { send(Int32(key)) }
     }
+    checks += try checkSessionEnd(api: api, session: session, profile: profile)
     for (name, keys, expected) in [
       ("plain Return", [XK_Return], "nihao"),
       ("Return after moving left", [XK_Left, XK_Return], "nihao"),

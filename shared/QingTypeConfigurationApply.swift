@@ -35,8 +35,12 @@ enum QingTypeConfigurationApply {
       try prepared.save(to: directory) { snapshot in
         // Check the exact pre-write snapshot, including edits made while the
         // settings window was open. A stale draft must never replace them.
-        if let expected, try !expected.matches(snapshot["settings.json"]) {
-          throw SettingsError.invalid("settings.json 已在外部修改。请退出并重新打开清言设置，核对后点“保存并应用”。")
+        if let expected {
+          guard try expected.matches(snapshot["settings.json"]) else {
+            throw SettingsError.invalid("settings.json 已被修改或包含当前版本不支持的字段。请重新打开设置核对，原文件已保留。")
+          }
+        } else {
+          try QingTypeSettings.checkExistingSettings(snapshot["settings.json"])
         }
         try manager.createDirectory(at: backup, withIntermediateDirectories: true)
         for (name, data) in snapshot { try data.write(to: backup.appendingPathComponent(name), options: .atomic) }

@@ -48,6 +48,18 @@ struct SettingsSafetyTests {
     }
 
     let originalJSON = try Data(contentsOf: root.appendingPathComponent("settings.json"))
+    let phraseFile = root.appendingPathComponent("custom_phrase.txt")
+    for text in ["#注释", "  #注释", "第一行\r\n第二行", "第一行\u{2028}第二行", "甲\t乙", "甲\0乙"] {
+      var invalid = settings
+      invalid.phrases[0].text = text
+      try rejects { try invalid.save(to: root) }
+      try expect(try Data(contentsOf: root.appendingPathComponent("settings.json")) == originalJSON &&
+                 String(contentsOf: phraseFile, encoding: .utf8) == updatedPhrase,
+                 "invalid shortcut text leaves both settings and deployed phrases intact")
+    }
+    var valid = settings
+    valid.phrases[0].text = "语言 C#"
+    try valid.validate()
     settings.phrases.append(.init(code: "bad\ncode", text: "不能写入"))
     try rejects { try settings.save(to: root) }
     let unchanged = try Data(contentsOf: root.appendingPathComponent("settings.json"))

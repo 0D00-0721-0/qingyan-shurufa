@@ -199,6 +199,43 @@ struct QingTypeSettings: Codable, Equatable {
     try decode(readJSON(from: directory))
   }
 
+  private func encodedSettings() throws -> Data {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+    return try encoder.encode(self)
+  }
+
+  // Codable ignores unknown keys, including nested ones. A decoded equality
+  // check alone can silently discard settings written by another version.
+  // Allow old files with missing defaults and harmless formatting changes.
+  private func canRewrite(_ source: Data?) throws -> Bool {
+    guard let source else { return true }
+    let encoded = try encodedSettings()
+    if source == encoded { return true }
+    func covered(_ input: Any, by output: Any) -> Bool {
+      if let fields = input as? [String: Any] {
+        guard let known = output as? [String: Any] else { return false }
+        return fields.allSatisfy { key, value in
+          guard let target = known[key] else { return false }
+          return covered(value, by: target)
+        }
+      }
+      if let elements = input as? [Any] {
+        guard let targets = output as? [Any], elements.count == targets.count else { return false }
+        return zip(elements, targets).allSatisfy { covered($0, by: $1) }
+      }
+      return true
+    }
+    return try covered(JSONSerialization.jsonObject(with: source), by: JSONSerialization.jsonObject(with: encoded))
+  }
+
+  static func checkExistingSettings(_ data: Data?) throws {
+    guard let data else { return }
+    guard try decode(data).canRewrite(data) else {
+      throw SettingsError.invalid("settings.json 含有当前版本无法保留的字段，已停止写入。请使用支持这些字段的版本。")
+    }
+  }
+
   /// Keep a fingerprint of the exact bytes read or generated, never a later
   /// read of the path. A formatting-only edit still gets a semantic comparison.
   struct Snapshot {
@@ -217,12 +254,14 @@ struct QingTypeSettings: Codable, Equatable {
 
     init(from directory: URL) throws {
       let data = try QingTypeSettings.readJSON(from: directory)
-      self.init(try QingTypeSettings.decode(data), json: data)
+      let settings = try QingTypeSettings.decode(data)
+      // Only grant the fast path to a snapshot we can write without losing keys.
+      self.init(settings, json: try settings.canRewrite(data) ? data : nil)
     }
 
     func matches(_ data: Data?) throws -> Bool {
       if let digest, let data, SHA256.hash(data: data) == digest { return true }
-      return try QingTypeSettings.decode(data) == settings
+      return try QingTypeSettings.decode(data) == settings && settings.canRewrite(data)
     }
 
     /// Recovery must still inspect the restored file if its parent task was
@@ -281,10 +320,12 @@ struct QingTypeSettings: Codable, Equatable {
       }
     }
     for phrase in phrases {
+      let text = phrase.text.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !phrase.code.isEmpty, phrase.code.utf8.allSatisfy({ (97...122).contains($0) }),
-            !phrase.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-            !phrase.text.contains(where: { $0 == "\n" || $0 == "\r" || $0 == "\t" }) else {
-        throw SettingsError.invalid("短语编码只能包含小写英文字母，内容不能为空或包含换行、制表符。")
+            !text.isEmpty, !text.hasPrefix("#"),
+            phrase.text.rangeOfCharacter(from: .newlines) == nil,
+            !phrase.text.contains("\t"), !phrase.text.contains("\0") else {
+        throw SettingsError.invalid("短语编码只支持小写英文字母。内容不能为空、以 # 开头或包含换行、制表符、空字符。")
       }
       guard codes.insert(phrase.code).inserted else {
         throw SettingsError.invalid("短语编码“\(phrase.code)”重复，请使用不同编码。")
@@ -333,9 +374,7 @@ struct QingTypeSettings: Codable, Equatable {
     """
     let phraseText = Self.managedHeader + "# 编码需为小写英文字母。\n" +
       phrases.map { "\($0.text)\t\($0.code)\t10000\n" }.joined()
-    let encoder = JSONEncoder()
-    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-    var files = ["settings.json": try encoder.encode(self),
+    var files = ["settings.json": try encodedSettings(),
             "default.custom.yaml": Data(defaults.utf8),
             "squirrel.custom.yaml": Data(appearance.utf8),
             "custom_phrase.txt": Data(phraseText.utf8)]
@@ -462,6 +501,7 @@ struct QingTypeSettings: Codable, Equatable {
     if let transactionBackup {
       try transactionBackup(previous)
     } else if !changed.isEmpty && !previous.isEmpty {
+      try Self.checkExistingSettings(previous["settings.json"])
       let backup = directory.appendingPathComponent("backups/\(UUID().uuidString)", isDirectory: true)
       try manager.createDirectory(at: backup, withIntermediateDirectories: true)
       for (name, data) in previous { try data.write(to: backup.appendingPathComponent(name), options: .atomic) }

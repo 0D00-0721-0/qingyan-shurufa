@@ -53,7 +53,8 @@ enum InstallationService {
   }
 
   /// Equal version and healthy: recompile the configuration and make sure the
-  /// input source is enabled, without copying, backing up or swapping bundles.
+  /// input source is enabled without replacing bundles. Activation still backs
+  /// up the input-source caches so a failed activation can restore them.
   @MainActor
   private static func redeploy(status: QingTypeInstallationStatus) async throws -> QingTypeDeploymentReport {
     guard FileManager.default.fileExists(atPath: installedURL.path) else {
@@ -77,6 +78,7 @@ enum InstallationService {
       throw SettingsError.invalid("部署失败，输入源与缓存已恢复。\(original)")
     }
     guard let report else { throw SettingsError.invalid("输入法尚未完成初始化。") }
+    try? QingTypeBackupRetention.finishInstallation(at: backup)
     return report
   }
 
@@ -116,8 +118,7 @@ enum InstallationService {
       }
     }
     guard let report else { throw SettingsError.invalid("输入法尚未完成初始化。") }
-    try? QingTypeBackupRetention.markOwned(backup)
-    pruneBackups()
+    try? QingTypeBackupRetention.finishInstallation(at: backup)
     return report
   }
 
@@ -145,10 +146,4 @@ enum InstallationService {
     return report
   }
 
-  /// Keeps only the newest transaction backups. They are QingType-owned copies
-  /// that otherwise grow on every reinstall and every saved configuration.
-  private static func pruneBackups() {
-    let root = QingTypePaths.userDirectory.appendingPathComponent("backups")
-    _ = try? QingTypeBackupRetention.prune(in: root, prefixes: ["install-", "apply-"], keeping: 3)
-  }
 }

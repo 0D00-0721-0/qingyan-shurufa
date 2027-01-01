@@ -102,6 +102,28 @@ struct InstallationTransactionTests {
     guard reportedIncomplete, !fm.fileExists(atPath: fresh.path), freshFake.enabled.isEmpty else {
       throw SettingsError.invalid("first-install rollback must report a retained registration")
     }
+    let history = root.appendingPathComponent("history")
+    let incomplete = history.appendingPathComponent("install-\(UUID())")
+    try fm.createDirectory(at: incomplete, withIntermediateDirectories: true)
+    var completed: [URL] = []
+    for i in 1...5 {
+      let backup = history.appendingPathComponent("install-\(UUID())")
+      let session = QingTypeInstallationSession(before: successBefore, cacheRoot: cache,
+        cacheBackup: backup.appendingPathComponent("input-source-cache"), command: successFake.run)
+      try Data("cache \(i)".utf8).write(to: cacheFile)
+      try session.backUpCache()
+      try await session.enableInputSource(app: destination)
+      try QingTypeBackupRetention.finishInstallation(at: backup)
+      completed.append(backup)
+      guard fm.fileExists(atPath: backup.path) else { throw SettingsError.invalid("lost newest cache backup") }
+    }
+    let kept = try fm.contentsOfDirectory(at: history, includingPropertiesForKeys: nil)
+    guard kept.count == 4, fm.fileExists(atPath: incomplete.path),
+          try QingTypeBackupRetention.unmarkedBackups(in: history, prefix: "install-").map(\.lastPathComponent) == [incomplete.lastPathComponent],
+          completed.filter({ fm.fileExists(atPath: $0.path) }).count == 3 else {
+      throw SettingsError.invalid("completed cache backups did not rotate independently of unfinished backups")
+    }
+    print("PASS: five same-version activations keep three managed cache backups and leave the unfinished one alone")
     print("PASS: register and explicit or silent enable failure restore old bundle, input source, cache and isolated user data")
     print("PASS: successful upgrade preserves isolated dictionary, learning and settings")
     print("PASS: first-install rollback reports retained system registration")

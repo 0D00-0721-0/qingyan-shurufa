@@ -160,9 +160,9 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
     inputSettingsCache.current
   }
 
-  func loadSettings(for schemaID: String) -> QingTypePagingBindings {
+  func loadSettings(for schemaID: String) -> QingTypeKeyBindings {
     if schemaID.count == 0 || schemaID.first == "." {
-      return QingTypePagingBindings()
+      return QingTypeKeyBindings()
     }
     let schema = SquirrelConfig()
     if let panel = panel, let config = self.config {
@@ -175,7 +175,7 @@ final class SquirrelApplicationDelegate: NSObject, NSApplicationDelegate {
       }
     }
     defer { schema.close() }
-    return schema.pagingBindings()
+    return schema.keyBindings()
   }
 
   // AppKit can terminate without returning from run(). In-process Rime
