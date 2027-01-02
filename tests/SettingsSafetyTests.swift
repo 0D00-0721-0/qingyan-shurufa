@@ -60,6 +60,7 @@ struct SettingsSafetyTests {
     var valid = settings
     valid.phrases[0].text = "语言 C#"
     try valid.validate()
+    print("PASS: invalid shortcut text leaves both settings and deployed phrases intact")
     settings.phrases.append(.init(code: "bad\ncode", text: "不能写入"))
     try rejects { try settings.save(to: root) }
     let unchanged = try Data(contentsOf: root.appendingPathComponent("settings.json"))

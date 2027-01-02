@@ -60,6 +60,7 @@ struct ContentTests {
       try expect(try QingTypeBackupRetention.contents(of: destination) == beforeBatch,
                  "failed batch leaves no tables or staging directory and preserves existing data")
     }
+    print("PASS: failed batch leaves no tables or staging directory and preserves existing data")
     let batch = try QingTypeContent.importDictionaries(from: [input, numeric], into: destination)
     try expect(batch.map(\.name) == ["package", "8105"] && batch.flatMap(\.tables).count == 3 &&
                batch.flatMap(\.tables).allSatisfy {

@@ -236,6 +236,7 @@ struct PersonalDictionaryTests {
                      (try Data(contentsOf: json)) == edited, "external keys survive a blocked configuration transaction")
         }
       }
+      print("PASS: external keys survive a blocked configuration transaction")
       var external = baseline.settings
       external.personalWords[0].weight += 1
       let prepared = try QingTypeSettings.PreparedSave(draft)

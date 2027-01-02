@@ -1,0 +1,72 @@
+[
+  {
+    "id": "QT-001", "priority": "P1", "title": "展开滚动后提交屏幕外的候选",
+    "observed": "ebbfbf4", "fixedIn": "f27059d",
+    "steps": "展开并选中第二行，滚动到该行消失，分别按空格和回车。",
+    "test": "sources/QingTypeDiagnostics.swift",
+    "checks": ["manual scrolling moves a hidden body highlight onto a fully visible row", "Space and Return cannot commit an offscreen body candidate"]
+  },
+  {
+    "id": "QT-002", "priority": "P1", "title": "收起候选窗后跨页漏词或重复",
+    "observed": "ebbfbf4", "fixedIn": "f27059d",
+    "steps": "每页 7 项，展开再收起，跨第 64 项往返翻页，再从第 64 项直接收起。",
+    "test": "sources/QingTypeDiagnostics.swift",
+    "checks": ["expand-collapse paging crosses 64 exactly once with menu size 7, row limit 7", "reverse paging crosses the expanded snapshot boundary with menu size 7, row limit 7", "collapsing on candidate 64 leaves a contiguous next page with menu size 7, row limit 7"]
+  },
+  {
+    "id": "QT-003", "priority": "P2", "title": "展开网格过早截断长句",
+    "observed": "ebbfbf4", "fixedIn": "f27059d",
+    "steps": "用 16 和 32 磅分别展开混排长短词，检查 24 字长句的末字与箭头。",
+    "test": "sources/QingTypeDiagnostics.swift",
+    "checks": ["a 24-character phrase fits in both expanded header and body at 16 pt", "a 24-character phrase fits in both expanded header and body at 32 pt"]
+  },
+  {
+    "id": "QT-004", "priority": "P1", "title": "小屏竖排遮挡光标或可选中隐藏项",
+    "observed": "ebbfbf4", "fixedIn": "f27059d",
+    "steps": "在可用高度较小的屏幕中间用 32 磅竖排，设每页 9 项，按不可见编号并翻页。",
+    "test": "sources/QingTypeDiagnostics.swift",
+    "checks": ["large vertical candidates stay clear of the caret and hidden digits are inert at height 320", "stacked reverse paging restores the same visible choices"]
+  },
+  {
+    "id": "QT-005", "priority": "P0", "title": "结束组合时误删选区或丢失已选汉字",
+    "observed": "ebbfbf4 + 候选窗修复", "fixedIn": "f27059d",
+    "steps": "在临时文稿中选中文字切换输入源。再输入 nihao 并只选「你」，切换焦点两次，应只保留一份「你hao」。",
+    "test": "sources/QingTypeInputModeDiagnostics.swift",
+    "checks": ["factory: ending an idle session leaves selected host text alone", "Rime Ice: ending an idle session leaves selected host text alone", "Rime Ice: ending a partial conversion preserves confirmed Chinese and all remaining letters", "Rime Ice: repeated deactivation cannot duplicate input or erase the next selection"]
+  },
+  {
+    "id": "QT-006", "priority": "P1", "title": "雾凇特殊编码中的数字被当成选词键",
+    "observed": "ebbfbf4 + 候选窗修复", "fixedIn": "f27059d",
+    "steps": "在收起状态输入 R12345、U4e2d、N20260101、cC1+2 和 v10，再用 ni 的数字 2 选词。",
+    "test": "sources/QingTypeRimeIceDiagnostics.swift",
+    "checks": ["R12345 passes matching digits to the Rime Ice translator", "U4e2d passes matching digits to the Rime Ice translator", "N20260101 passes matching digits to the Rime Ice translator", "cC1+2 passes matching digits to the Rime Ice translator", "v10 passes matching digits to the Rime Ice translator", "ordinary pinyin retains visible numeric selection"]
+  },
+  {
+    "id": "QT-007", "priority": "P2", "title": "快捷短语被当成注释或拆成多行",
+    "observed": "ebbfbf4 + 候选窗修复", "fixedIn": "f27059d",
+    "steps": "用以 # 开头和带 CRLF 的短语尝试保存，检查设置与短语文件不变。",
+    "test": "tests/SettingsSafetyTests.swift",
+    "checks": ["invalid shortcut text leaves both settings and deployed phrases intact"]
+  },
+  {
+    "id": "QT-008", "priority": "P2", "title": "批量导入词库失败后留下孤立文件",
+    "observed": "ebbfbf4 + 候选窗修复", "fixedIn": "f27059d",
+    "steps": "隔离目录中将缺少依赖的词库放在有效词库之后，连续导入失败三次，检查目录摘要。",
+    "test": "tests/ContentTests.swift",
+    "checks": ["failed batch leaves no tables or staging directory and preserves existing data"]
+  },
+  {
+    "id": "QT-009", "priority": "P0", "title": "保存时覆盖外部添加的配置字段",
+    "observed": "ebbfbf4 + 候选窗修复", "fixedIn": "f27059d",
+    "steps": "在隔离配置顶层及词条内部加未知字段，直接保存或重新打开后保存，检查原文件不变。",
+    "test": "tests/PersonalDictionaryTests.swift",
+    "checks": ["external keys survive a blocked configuration transaction"]
+  },
+  {
+    "id": "QT-010", "priority": "P2", "title": "同版本重新启用后缓存备份未轮换",
+    "observed": "ebbfbf4 + 候选窗修复", "fixedIn": "f27059d",
+    "steps": "在隔离目录连续模拟 5 次启用，检查 3 份受管备份和未完成备份都保留。",
+    "test": "tests/InstallationTransactionTests.swift",
+    "checks": ["five same-version activations keep three managed cache backups and leave the unfinished one alone"]
+  }
+]

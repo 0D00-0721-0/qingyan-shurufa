@@ -7,6 +7,7 @@ if [[ "${QINGTYPE_REQUIRE_RIME_ICE_TEST:-0}" == "1" ]] &&
   exit 1
 fi
 python3 tests/TestRunnerTests.py
+python3 tests/StabilityTests.py
 python3 tests/VersionTests.py
 python3 tests/BuildIdentityTests.py
 python3 tests/AcceptanceBuildTests.py

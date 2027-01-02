@@ -97,6 +97,8 @@ open "build/distribution/清言.app"
 
 构建脚本会按 `dependencies/runtime.lock.json` 获取固定版本的 Rime 运行库，并校验下载内容。默认不会安装鼠须管，也不会读取现有鼠须管用户配置。运行库来源、哈希和许可信息见[固定依赖说明](docs/DEPENDENCIES.md)。
 
+做完整的版本对比时，在仓库根目录执行 `./scripts/check-stability.sh`。它包含开发构建和完整测试，另用本地雾凇包与已校验的万象模型复测 5,000 条合成题、离屏按键延迟和内存。结果保存在 `build/stability/` 下的独立目录。缺少组件时报告会列出未测项，详见[稳定性检查与缺陷档案](docs/STABILITY.md)。
+
 开发安装与卸载：
 
 ```sh

@@ -33,6 +33,7 @@
 3. 使用项目脚本进行构建和验证：
    - `./scripts/build-dev.sh`
    - `./scripts/test.sh`
+   - `./scripts/check-stability.sh`（整体稳定性检查，含前两步。对照固定基线，按[缺陷档案与验收规则](docs/STABILITY.md)区分旧问题复发、新增记录、测试失败及待实机验证项）
    - `./scripts/install-dev.sh`（需要实际安装验收时）
    - `./scripts/package-app.sh`（涉及分发包时）
 4. 日常开发、提交与推送默认在本机完成上述构建和测试验证；`qingtype-ci.yml` 仅在手动触发或 PR 时运行。除非维护者明确要求，不得擅自恢复 `push` 自动 CI，也不得主动触发云端 GitHub Actions 或等待云端运行器排队。
