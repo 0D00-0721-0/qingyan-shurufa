@@ -326,4 +326,128 @@ function M.func(code, seg, env)
     yield(c)
   end
 end
+
+-- The model supplies one sentence. Compare it with a word-frequency path
+-- over its exact syllables, using the same read-only dictionary as spelling.
+M.sentence = {}
+function M.sentence.init(env)
+  local config = env.engine.schema.config
+  if (config:get_string("grammar/language") or "") ~= "" and
+      config:get_bool("qingtype_lookup/enable_user_dict") == false then
+    env.lookup = Component.Translator(env.engine, "qingtype_lookup", "script_translator@qingtype_lookup")
+  end
+end
+
+function M.sentence.tags_match(seg, env)
+  if not env.lookup or seg.start ~= 0 or not seg:has_tag("abc") then return false end
+  local ctx = env.engine.context
+  local code = ctx.input
+  return #code >= 15 and #code <= 96 and seg._end == #code and ctx.caret_pos == #code
+      and not code:find("[^a-z]") and not ctx:get_option("traditionalization")
+      and not ctx:get_option("search_single_char")
+end
+
+-- A higher total score elsewhere in the sentence must not be enough
+-- to replace a word. Check the dictionary evidence at each changed Hanzi.
+local function checkedSentence(first, entries, path, n)
+  local words, original = {}, {}
+  for _, entry in ipairs(entries) do
+    local word = {length=utf8.len(entry.text), weight=entry.weight}
+    for _=1,word.length do original[#original+1] = word end
+  end
+  if #original ~= n then return end
+  local chars = {utf8.codepoint(first.text, 1, -1)}
+  local start, index = nil, 1
+  local particles = "吗吧呢啊"
+  while index <= n do
+    local word = path[index]
+    words[#words+1] = word.text
+    for _, char in utf8.codes(word.text) do
+      local old = chars[index]
+      if char < 0x3400 or char > 0x9fff or old < 0x3400 or old > 0x9fff then return end
+      if char ~= old then
+        start = start or index
+        if index - start >= 4 then return end
+        if index == n and particles:find(utf8.char(old), 1, true) then return end
+        -- Prefer more context or a fourfold advantage at equal length.
+        -- A separate final particle can complete a longer replacement.
+        if not (index == n and start < n and particles:find(utf8.char(char), 1, true)) then
+          local previous = original[index]
+          if word.length < previous.length or
+              (word.length == previous.length and word.weight < previous.weight + math.log(4)) then return end
+        end
+      end
+      index = index + 1
+    end
+  end
+  if start then return table.concat(words) end
+end
+
+local function alternative(first, env)
+  local units = {}
+  for part in first.preedit:gmatch("%S+") do
+    if not syllables[part] then return end
+    units[#units+1] = part
+  end
+  local n = #units
+  if n < 7 or n > 24 or utf8.len(first.text) ~= n or
+      table.concat(units) ~= env.engine.context.input then return end
+
+  -- A fixed cost per word keeps a run of common single characters from
+  -- beating a phrase. Compare both paths on the same scale.
+  local sentence = first:to_sentence()
+  if not sentence then return end
+  local cost = 12
+  local entries, base = sentence.entrys, 0
+  for _, entry in ipairs(entries) do
+    base = base + entry.weight - cost
+  end
+  local score, path = {[n+1]=0}, {}
+  for i=n,1,-1 do
+    -- One bounded prefix lookup per position. Apostrophes prevent a
+    -- spelling from swallowing the first letter of the next syllable.
+    local last = math.min(n, i+4)
+    local tr = query(env.lookup, table.concat(units, "'", i, last))
+    if tr then
+      local count = 0
+      for word in tr:iter() do
+        count = count + 1
+        if word.type == "phrase" then
+          local nextPos = i + utf8.len(word.text)
+          if nextPos > i and nextPos <= last+1 and score[nextPos] and
+              word.comment == table.concat(units, " ", i, nextPos-1) then
+            local weight = word:to_phrase().weight
+            local value = score[nextPos] + weight - cost
+            if not score[i] or value > score[i] then
+              score[i] = value
+              path[i] = {text=word.text, weight=weight, length=nextPos-i}
+            end
+            if nextPos == i+1 then break end
+          end
+        end
+        if count >= 14 then break end
+      end
+    end
+  end
+  if not score[1] or score[1] <= base then return end
+  local text = checkedSentence(first, entries, path, n)
+  if text then return Candidate("qingtype_sentence", 0, first._end, text, "备选整句") end
+end
+
+function M.sentence.func(input, env)
+  local position, first = 0, nil
+  for c in input:iter() do
+    position = position + 1
+    if position == 1 and c.type == "sentence" and c.start == 0 and c._end == #env.engine.context.input then
+      first = c
+    elseif position == 2 and first and c._end < first._end then
+      -- Leave any existing full-input alternatives ahead of partial words.
+      -- A failed optional lookup must never interrupt the native menu.
+      local ok, other = pcall(alternative, first, env)
+      if ok and other then yield(other) end
+    end
+    yield(c)
+  end
+end
+
 return M

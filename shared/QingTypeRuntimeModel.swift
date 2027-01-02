@@ -151,6 +151,10 @@ enum QingTypeRuntimeModel {
           translator.removeValue(forKey: "max_homophones")
           schema["translator"] = translator
           for key in QingTypeRimeIce.wanxiangPenalties.keys { grammar.removeValue(forKey: key) }
+          if var engine = schema["engine"] as? [String: Any], let filters = engine["filters"] as? [String] {
+            engine["filters"] = filters.filter { $0 != QingTypeRimeIce.sentenceFilter }
+            schema["engine"] = engine
+          }
         }
         grammar["language"] = ""
         grammar.removeValue(forKey: "collocation_prism")

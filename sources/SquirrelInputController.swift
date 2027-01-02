@@ -678,9 +678,7 @@ private extension QingTypeInputController {
         )
         let readFailed = expandedCandidates.isEmpty
         if readFailed {
-          expandedCandidates = candidates.enumerated().map {
-            QingTypeCandidate(index: start + $0.offset, text: $0.element)
-          }
+          expandedCandidates = QingTypeCandidateSource.page(candidates, comments: comments, startingAt: start)
         }
         candidatePresenter?.update(candidates: expandedCandidates, highlighted: start + highlighted,
                                    hasMore: readFailed && !lastPage, settings: currentSettings.candidateSettings,
@@ -690,6 +688,7 @@ private extension QingTypeInputController {
           api: rimeAPI,
           session: session,
           pageCandidates: candidates,
+          comments: comments,
           startingAt: start,
           highlightedOffset: highlighted,
           pageSize: currentSettings.pageSize,

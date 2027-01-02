@@ -136,16 +136,92 @@ enum QingTypeRimeIceDiagnostics {
         ("nihaoa", "你好啊"), ("iphone", "iPhone")
       ]
       if settings.activeModel?.sha256 == QingTypeRimeIce.tunedWanxiangHansSHA256 {
+        let code = "zhejitianwoyizhizaifuxijisuanjiwangluo"
+        let expected = "这几天我一直在复习计算机网络"
+        let words = candidates(code)
+        try expect(words.count > 2 && words[0].text != expected && words[1].text == expected &&
+                   words[1].isSentenceAlternative && words.filter { $0.text == expected }.count == 1 &&
+                   words[2].text == "这几天", "a distinct whole-sentence alternative precedes native prefixes once")
+        var menu = RimeContext_stdbool.rimeStructInit()
+        guard api.get_context(session, &menu) else { throw SettingsError.invalid("无法读取整句候选。") }
+        let offsets = 0..<Int(menu.menu.num_candidates)
+        let items = offsets.map { String(cString: menu.menu.candidates[$0].text) }
+        let comments = offsets.map { menu.menu.candidates[$0].comment.map { String(cString: $0) } ?? "" }
+        _ = api.free_context(&menu)
+        let batch = QingTypeCandidateSource.collapsedBatch(api: api, session: session, pageCandidates: items,
+          comments: comments, startingAt: 0, highlightedOffset: 0, pageSize: 7, lastPage: false)
+        try expect(batch.candidates == Array(words.prefix(7)), "Rime page and iterator agree on the alternate sentence")
+        var screen = NSRect(x: 0, y: 0, width: 1000, height: 700)
+        let panel = QingTypeCandidatePresenter(showsWindow: false, visibleScreen: { _ in screen }, reduceMotion: { true })
+        defer { panel.hide() }
+        panel.onSelect = { picked = $0 }
+        panel.onLoadExpandedCandidates = { words }
+        func displayPair() {
+          panel.update(candidates: batch.candidates, highlighted: 0, hasMore: true,
+                       settings: QingTypeCandidateSettings(settings),
+                       caretRect: NSRect(x: 80, y: 400, width: 1, height: 20), composition: code)
+        }
+        displayPair()
+        picked = nil
+        try expect(panel.window.numberedCandidates.prefix(2).elementsEqual(words.prefix(2)) &&
+                   panel.handleKey(code: 49, text: " ") && picked == 0,
+                   "both sentence choices fit and Space still picks the first")
+        panel.expand()
+        try expect(panel.window.numberedCandidates.prefix(2).elementsEqual(words.prefix(2)) &&
+                   panel.handleKey(code: 19, text: "2") && picked == 1, "expanded number 2 picks the alternate sentence")
+        panel.hide()
+        screen.size.width = 330
+        displayPair()
+        picked = nil
+        try expect(panel.window.numberedCandidates.count == 1 && panel.handleKey(code: 19, text: "2") &&
+                   picked == nil && panel.page(up: false) && panel.window.numberedCandidates.first?.index == 1,
+                   "a narrow screen hides number 2 and pages to the alternate sentence")
+        panel.hide()
+        screen.size.width = 1000
+        displayPair()
+        try expect(panel.handleKey(code: 19, text: "2", digitIsInput: digitIsInput) &&
+                   picked == 1 && api.select_candidate(session, 1), "compact number 2 selects the second engine candidate")
+        var selected = RimeCommit.rimeStructInit()
+        let committed = api.get_commit(session, &selected)
+        let sentence = selected.text.map { String(cString: $0) }
+        if committed { _ = api.free_commit(&selected) }
+        try expect(committed && sentence == expected && api.get_input(session).map { String(cString: $0) } == "",
+                   "alternative commits exactly once with no unconsumed pinyin")
+        let confirmation = candidates("wozhebianquerenyihouhuimashangchuliwenti")
+        try expect(confirmation.count >= 2 && confirmation[1].isSentenceAlternative &&
+                   confirmation[1].text == "我这边确认以后会马上处理问题",
+                   "a strong same-length reading can supply a second sentence")
+        let weak = candidates("wobabeibaowangzaijialile")
+        try expect(weak.first?.text == "我把背包忘在家里了" && !weak.contains(where: \.isSentenceAlternative),
+                   "an unrelated segmentation gain cannot break a stronger phrase")
+        let partial = candidates(code)
+        try expect(partial.count > 2 && partial[2].text == "这几天" && api.select_candidate(session, partial[2].index) &&
+                   api.get_input(session).map { String(cString: $0) } == code &&
+                   !QingTypeCandidateSource.read(api: api, session: session, startingAt: 0, limit: 7)
+                     .contains(where: \.isSentenceAlternative), "choosing a prefix keeps the remaining segment native")
+        api.clear_composition(session)
+        let identical = candidates("youmeiyougenghaodebanfajiejuewenti")
+        try expect(identical.first?.text == "有没有更好的办法解决问题" &&
+                   !identical.contains(where: \.isSentenceAlternative), "identical whole sentences are not repeated")
+        try expect(!candidates("nihaozheshiceshiy").contains(where: \.isSentenceAlternative),
+                   "incomplete syllables keep the native menu")
         commits += [
           ("jintianwanshanghaixuyaokanyibianketangbiji", "今天晚上还需要看一遍课堂笔记"),
           ("wodasuanzhoumozaijiatingyinyue", "我打算周末在家听音乐"),
-          ("zhedaotihaiyoubiedejiefama", "这道题还有别的解法吗")
+          ("zhedaotihaiyoubiedejiefama", "这道题还有别的解法吗"),
+          ("wozhaobudaozuotiandeshipinle", "我找不到昨天的视频了"),
+          ("zhejitianwoyizhizaikaolvbiyeshejideshiqing", "这几天我一直在考虑毕业设计的事情"),
+          ("congzhelidaochengdudagaiyaoduojiu", "从这里到成都大概要多久"),
+          ("ditiehaiyoujizhancaidaoxuexiao", "地铁还有几站才到学校"),
+          // More aggressive collocation settings lost these previously correct sentences.
+          ("nishenbianyoumeiyouxihuankanshudepengyou", "你身边有没有喜欢看书的朋友"),
+          ("wobutaiqingchuzhecimianshidejutishijian", "我不太清楚这次面试的具体时间")
         ]
       }
       for (code, expected) in commits {
         let first = candidates(code).first
         guard first?.text == expected, api.select_candidate(session, 0) else {
-          throw SettingsError.invalid("FAIL: Rime Ice first candidate for \(code) should be \(expected)")
+          throw SettingsError.invalid("FAIL: Rime Ice first candidate for \(code) should be \(expected), got \(first?.text ?? "none")")
         }
         var selected = RimeCommit.rimeStructInit()
         let committed = api.get_commit(session, &selected)

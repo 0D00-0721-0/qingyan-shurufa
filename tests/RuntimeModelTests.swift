@@ -95,14 +95,16 @@ struct RuntimeModelTests {
     try expect(QingTypeRuntimeModel.readStatus(in: root)?.message == nil, "successful startup clears the previous warning")
     let ice = root.appendingPathComponent("build/rime_ice.schema.yaml")
     let tuned = """
+    engine:
+      filters: ["lua_filter@*corrector", "\(QingTypeRimeIce.sentenceFilter)", uniquifier]
     translator:
       prism: qingtype_rime_ice
-      max_homophones: 4
+      max_homophones: 5
     grammar:
       language: qingtype_model_\(QingTypeRimeIce.tunedWanxiangHansSHA256)
-      collocation_penalty: -24
-      non_collocation_penalty: -10
-      rear_penalty: -28
+      collocation_penalty: -24.25
+      non_collocation_penalty: -10.25
+      rear_penalty: -25.0
     """
     try tuned.write(to: ice, atomically: true, encoding: .utf8)
     let mismatched = try QingTypeRuntimeModel.prepare(in: root)
@@ -110,6 +112,8 @@ struct RuntimeModelTests {
     defer { try? fm.removeItem(at: iceStage.deletingLastPathComponent()) }
     let iceFallback = try String(contentsOf: iceStage.appendingPathComponent(ice.lastPathComponent), encoding: .utf8)
     try expect(!iceFallback.contains("max_homophones") && !iceFallback.contains("penalty") &&
+               !iceFallback.contains(QingTypeRimeIce.sentenceFilter) && iceFallback.contains("corrector") &&
+               iceFallback.contains("uniquifier") &&
                iceFallback.contains("qingtype_rime_ice"), "fallback removes model-specific Rime Ice scoring")
     try expect(try String(contentsOf: ice, encoding: .utf8) == tuned, "fallback preserves original Rime Ice cache")
     try fm.removeItem(at: ice)

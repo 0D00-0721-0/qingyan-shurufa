@@ -412,8 +412,10 @@ struct QingTypeSettings: Codable, Equatable {
         if activeModel?.sha256 == QingTypeRimeIce.tunedWanxiangHansSHA256 {
           // Keep alternatives at each word boundary and reduce the advantage
           // of incidental collocations. Leave the spelling probe unchanged.
-          patch["translator/max_homophones"] = 4
+          patch["translator/max_homophones"] = 5
           for (key, value) in QingTypeRimeIce.wanxiangPenalties { patch["grammar/" + key] = value }
+          // Keep Rime Ice's final uniquifier after the optional second sentence.
+          patch["engine/filters/@before last"] = QingTypeRimeIce.sentenceFilter
         }
       }
       if activeModel != nil {

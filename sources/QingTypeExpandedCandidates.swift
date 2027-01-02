@@ -48,7 +48,12 @@ private struct CollapsedCandidateLayout {
     while cursor < candidates.count {
       // A single phrase wider than the usual capsule can use more of the
       // screen. It must never be forced into the old 180-point cell cap.
-      let limit = min(screenWidth, max(QingTypeCandidateMetrics.nativeWidth(pointSize: pointSize), naturalWidth(at: cursor) + chrome))
+      var limit = min(screenWidth, max(QingTypeCandidateMetrics.nativeWidth(pointSize: pointSize), naturalWidth(at: cursor) + chrome))
+      // Keep the two complete readings numbered together when both fit.
+      if cursor == 0, pageSize >= 2, candidates.count >= 2, candidates[1].isSentenceAlternative {
+        let pairWidth = naturalWidth(at: 0) + naturalWidth(at: 1) + chrome
+        if pairWidth <= screenWidth { limit = max(limit, pairWidth) }
+      }
       let maxCell = max(0, limit - chrome)
       var end = cursor
       var total = chrome
@@ -92,7 +97,12 @@ private struct ExpandedCandidateLayout {
     let chrome = QingTypeCandidateMetrics.chromeWidth
     // Six half-point columns grow in three-point steps. Round up before
     // clamping to the display so the longest phrase still fits after rounding.
-    let required = ceil((widths.max() ?? 0) / 3) * 3 + chrome
+    var required = ceil((widths.max() ?? 0) / 3) * 3 + chrome
+    if candidates.count >= 2, candidates[1].isSentenceAlternative {
+      // Both sentences need three whole columns on the expanded header.
+      let pairWidth = ceil(2 * max(widths[0], widths[1]) / 3) * 3 + chrome
+      if pairWidth <= maxWidth { required = max(required, pairWidth) }
+    }
     width = min(maxWidth, max(QingTypeCandidateMetrics.nativeWidth(pointSize: pointSize), required))
     // Half-point boundaries are exact in binary and avoid fractional-metric
     // overlap with the chevron while matching the 2x reference's column spacing.

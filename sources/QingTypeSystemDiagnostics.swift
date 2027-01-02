@@ -151,9 +151,10 @@ enum QingTypeSystemDiagnostics {
         defer { _ = api.free_context(&context) }
         let menu = context.menu
         let items = (0..<Int(menu.num_candidates)).map { menu.candidates[$0].text.map { String(cString: $0) } ?? "" }
+        let comments = (0..<Int(menu.num_candidates)).map { menu.candidates[$0].comment.map { String(cString: $0) } ?? "" }
         let base = Int(menu.page_no) * Int(menu.page_size)
         let highlight = Int(menu.highlighted_candidate_index)
-        let batch = QingTypeCandidateSource.collapsedBatch(api: api, session: session, pageCandidates: items,
+        let batch = QingTypeCandidateSource.collapsedBatch(api: api, session: session, pageCandidates: items, comments: comments,
           startingAt: base, highlightedOffset: highlight, pageSize: settings.pageSize, lastPage: menu.is_last_page)
         presenter.update(candidates: batch.candidates, highlighted: base + highlight, hasMore: batch.hasMore,
                          settings: QingTypeCandidateSettings(settings),

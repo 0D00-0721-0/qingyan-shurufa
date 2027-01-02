@@ -114,6 +114,31 @@ class InputQualityTests(unittest.TestCase):
                 edits[quality.typo_kind(clean.pop(text), code)] += 1
         self.assertEqual(edits, {'transpose': 20, 'repeat': 20, 'omission': 20, 'neighbor': 20})
 
+    def test_new_sentences_have_distinct_inputs_and_targets(self):
+        path = quality.CORPUS.with_name('input-quality-sentences.tsv')
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(),
+                         '4c71b28bc5bb34d6d899087a5c3fe05c24048d1b19fcc885b8544b9f44d1815d')
+        codes = {typed for _, _, typed, _ in omission_corpus.samples()}
+        targets = set()
+        for suffix in ('v1', 'v2', 'transfer', 'chinese'):
+            other = quality.CORPUS.with_name(f'input-quality-{suffix}.tsv')
+            for line in other.read_text(encoding='utf-8').splitlines()[1:]:
+                _, code, text = line.split('\t')
+                codes.add(code)
+                targets.add(text)
+        lines = path.read_text(encoding='utf-8').splitlines()
+        self.assertEqual(lines[0], 'group\tinput\texpected')
+        self.assertEqual(len(lines) - 1, 100)
+        for line in lines[1:]:
+            group, code, text = line.split('\t')
+            self.assertEqual(group, 'sentence')
+            self.assertRegex(code, '^[a-z]{1,128}$')
+            self.assertRegex(text, '^[一-鿿]+$')
+            self.assertNotIn(code, codes)
+            self.assertNotIn(text, targets)
+            codes.add(code)
+            targets.add(text)
+
     def test_invalid_reports_are_rejected(self):
         report = {'dataIsolated': True, 'quality': {
             'count': 5000, 'corpusSHA256': hashlib.sha256(quality.CORPUS.read_bytes()).hexdigest(),
